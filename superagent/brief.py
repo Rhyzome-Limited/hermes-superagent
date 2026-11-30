@@ -9,7 +9,7 @@ from .agents import ATTENTION_STATES, redact
 from .connectors import ConnectorSpec
 from .ledger import Item, ItemState, Ledger
 from .polling import source_health
-from .router import chat_safe
+from .router import chat_safe, strip_links
 
 UNTRACKED_REASON = "informational source"
 REOPENED_NOTE = "reopened at the source"
@@ -100,7 +100,7 @@ def build_brief(
     for title, rows in sections:
         if rows:
             lines += ["", f"{title} ({len(rows)})", *rows]
-    return Brief(chat_safe("\n".join(lines)), tuple(shown))
+    return Brief(chat_safe(strip_links("\n".join(lines))), tuple(shown))
 
 
 def _due(item: Item, now: float, stale_after: float, live_tickets: Collection[str]) -> bool:
