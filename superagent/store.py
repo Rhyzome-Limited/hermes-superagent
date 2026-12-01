@@ -497,6 +497,7 @@ class Store:
         style_fail: bool,
         plan_path: str,
         plan_sha256: str,
+        scope_class: str = "",
     ) -> Ticket:
         """Take the ready report of a plan assignment: store the plan, end the assignment and move the ticket to
         stage build. The ticket stays open for its build worker. The report is stored as relayed, since the plan
@@ -508,6 +509,8 @@ class Store:
             stage = connection.execute("SELECT stage FROM tickets WHERE id = ?", (ticket_id,)).fetchone()["stage"]
             if stage != Stage.PLAN.value:
                 raise ValueError(f"ticket {ticket_id} is in stage {stage}, not plan, so --plan is refused")
+            if scope_class:
+                _set_scope_class(connection, ticket_id, scope_class)
             connection.execute(
                 "INSERT INTO reports (assignment_id, ticket_id, state, summary, question, at, fields, style_fail, "
                 "relayed_at) VALUES (?,?,?,?,?,?,?,?,?)",

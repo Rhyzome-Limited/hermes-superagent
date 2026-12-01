@@ -475,6 +475,33 @@ def test_ready_at_max_running_queues_the_build(tmp_path: Path, monkeypatch: pyte
     wait_for(current_workdir(runtime, ticket_id) / "ran-worker")
 
 
+def test_ready_with_a_plan_keeps_the_scope_class_of_a_kastle_build_ticket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = f'[plan]\nargv = {json.dumps(marker_argv("ran-plan"))}\nloops = ["kastle-build-loop"]\n'
+    runtime = open_runtime(write_home(tmp_path, plan, json.dumps(marker_argv("ran-worker"))))
+    ticket_id = request(runtime.router, 1, "kastle-build-loop")
+    workdir = current_workdir(runtime, ticket_id)
+    wait_for(workdir / "ran-plan")
+    (workdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    args = ["--state", "ready", "--outcome", OUTCOME, "--plan", "plan.md", "--scope-class", "leo-gated"]
+    assert report(monkeypatch, workdir, *args) == 0
+    ticket = runtime.store.get_ticket(ticket_id)
+    assert (ticket.scope_class, ticket.stage) == ("leo-gated", "build")
+
+
+def test_ready_with_a_plan_and_a_scope_class_off_kastle_build_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = plan_home(tmp_path)
+    ticket_id, workdir = plan_ticket(runtime)
+    (workdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    args = ["--state", "ready", "--outcome", OUTCOME, "--plan", "plan.md", "--scope-class", "in-scope"]
+    assert report(monkeypatch, workdir, *args) == 1
+    assert runtime.store.get_assignment(workdir.name).status is AssignmentStatus.RUNNING
+    assert_nothing_changed(runtime, ticket_id, workdir)
+
+
 # Step 6: the build brief of a ticket with an approved plan.
 
 
@@ -648,7 +675,8 @@ _, _, section = Path(sys.argv[1]).read_text(encoding="utf-8").partition("## Appr
 lines = section.splitlines()
 path, digest = lines[0].removeprefix("Path: "), lines[1].removeprefix("sha256: ")
 ok = hashlib.sha256(Path(path).read_bytes()).hexdigest() == digest and lines[2].startswith("Build from this plan.")
-(home / "build-started").write_text("ok" if ok else "bad", encoding="utf-8")
+(home / "build-started.tmp").write_text("ok" if ok else "bad", encoding="utf-8")
+(home / "build-started.tmp").replace(home / "build-started")
 deadline = time.time() + 90
 while not (home / "release-build").exists() and time.time() < deadline:
     time.sleep(0.05)
@@ -683,7 +711,8 @@ def test_a_scripted_plan_worker_then_a_scripted_build_worker(tmp_path: Path) -> 
     assert "planning for" in (runtime.router.command_reply("status") or "")
 
     (home / "release-plan").touch()
-    wait_until(lambda: (home / "build-started").is_file())
+    started = home / "build-started"
+    wait_until(lambda: started.is_file() and started.read_text(encoding="utf-8") in ("ok", "bad"))
     assert (home / "build-started").read_text(encoding="utf-8") == "ok"
     ticket = runtime.store.get_ticket(ticket_id)
     assert (ticket.stage, ticket.status) == ("build", TicketStatus.OPEN)

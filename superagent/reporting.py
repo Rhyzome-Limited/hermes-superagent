@@ -97,7 +97,14 @@ def submit_report(
     machine_text = "\n".join(part for part in (fields.outcome, fields.details) if part)
     if approving:
         ticket = store.approve_plan(
-            identity.assignment_id, identity.token, machine_text, fields, bool(problems), plan_path, plan_sha256
+            identity.assignment_id,
+            identity.token,
+            machine_text,
+            fields,
+            bool(problems),
+            plan_path,
+            plan_sha256,
+            scope_class,
         )
         # A local import: runtime imports router, and router must not load with this module.
         from .runtime import open_runtime
