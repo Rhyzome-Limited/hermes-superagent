@@ -43,11 +43,17 @@ ASSESS_ATTEMPTS = 3
 OFFER_VALID_SECONDS = 3600.0
 _ATTACHMENT_TAG = re.compile(r"media:", re.IGNORECASE)
 _DIRECTIVE_OPENING = re.compile(r"\[(?=\[)")
-_MENTION = re.compile(r"@(?=everyone|here)|<@|<#")
+_MENTION = re.compile(r"@(?=everyone|here)|<(?=[@#])")
 _IMAGE_OPENING = re.compile(r"!(?=\[)")
-# Hermes's Telegram formatter builds a link from any [text](url), including one whose text spans lines or whose
-# URL holds parentheses, which _MARKDOWN_LINK leaves alone. Splitting "](" means no link can form downstream.
-_LINK_JOIN = re.compile(r"\](?=\()")
+# A "<" that opens an HTML tag or a Slack special mention: <a href>, </a>, <!channel>, <!subteam^S0123|@oncall>.
+_TAG_OPENER = re.compile(r"<(?=[/!a-z])", re.IGNORECASE)
+# A scheme colon: any scheme before a slash or a backslash, or a known scheme before anything (https:evil.com).
+_LINK_SCHEME = re.compile(
+    r"(?<![a-z0-9+.-])(?:[a-z0-9+.-]+:(?=[/\\])|(?:https?|mailto|tel|sms|javascript|data|vbscript):(?!\u200b))",
+    re.IGNORECASE,
+)
+_LINK_HOST = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+:\u200b[/\\]*)([^/\\?#\s<]*)", re.IGNORECASE)
+_BARE_DOT = re.compile(r"(?<!\u200b)\.")
 # No part runs past the next opening bracket, so a run of unclosed ones costs linear time. A nested image or link
 # these miss still loses its URL to _URL.
 _IMAGE_TAG = re.compile(r"!\[[^\[\]\n]*\]\([^()\n]*\)|<img\b[^<>]*>", re.IGNORECASE)
@@ -361,7 +367,7 @@ class Router:
             ]
         else:
             lines.append("No report yet.")
-        return chat_safe(redact("\n".join(line for line in lines if line)))
+        return chat_safe(strip_links(redact("\n".join(line for line in lines if line))))
 
     def is_allowed(self, trigger: Trigger) -> bool:
         rules = self.rules.sources.get(trigger.source)
@@ -447,9 +453,17 @@ class Router:
 
 
 def chat_safe(text: str) -> str:
-    quiet = _MENTION.sub(lambda match: match.group(0)[0] + "\u200b" + match.group(0)[1:], text)
-    unlinked = _LINK_JOIN.sub("] ", quiet)
-    return _IMAGE_OPENING.sub("! ", _DIRECTIVE_OPENING.sub("[ ", _ATTACHMENT_TAG.sub("media ", unlinked)))
+    """Text for a chat: no ping, no attachment tag, no directive, no image and no link a chat app would build."""
+    quiet = _MENTION.sub("\\g<0>\u200b", plain_links(text))
+    return _IMAGE_OPENING.sub("! ", _DIRECTIVE_OPENING.sub("[ ", _ATTACHMENT_TAG.sub("media ", quiet)))
+
+
+def plain_links(text: str) -> str:
+    """No link can form, and the address stays readable. Hermes's Telegram formatter builds a link from any
+    [text](url), even with nested or spaced parentheses, so "](" is split. A zero-width space goes inside a "<" that
+    opens a tag, after a scheme colon and before each dot of the host after that colon. A second pass adds nothing."""
+    unlinked = _LINK_SCHEME.sub("\\g<0>\u200b", _TAG_OPENER.sub("<\u200b", text.replace("](", "] (")))
+    return _LINK_HOST.sub(lambda match: match[1] + _BARE_DOT.sub("\u200b.", match[2]), unlinked)
 
 
 def strip_links(text: str) -> str:
