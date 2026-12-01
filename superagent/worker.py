@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -313,6 +314,18 @@ def _tree_exited_within(group: int | None, tree: Mapping[int, str], seconds: flo
         time.sleep(_STOP_POLL_SECONDS)
 
 
+def _check_approved_plan(ticket: Ticket) -> None:
+    """Refuse to start a build when its approved plan file is gone or changed after the approval."""
+    try:
+        digest = hashlib.sha256(Path(ticket.plan_path).read_bytes()).hexdigest()
+    except OSError as error:
+        raise OSError(
+            f"cannot read the approved plan {ticket.plan_path}: {error.strerror}, so the build does not start"
+        ) from error
+    if digest != ticket.plan_sha256:
+        raise OSError(f"the approved plan {ticket.plan_path} changed after the approval, so the build does not start")
+
+
 def is_same_process(pid: int, started_at: float) -> bool:
     process_start = _process_started_at(pid)
     return process_start is not None and abs(process_start - started_at) <= _PID_START_TOLERANCE_SECONDS
@@ -341,6 +354,8 @@ class SubprocessBackend:
             raise OSError(f"no {table} argv is configured, so no worker can start")
         if not ticket.loop and any("{loop}" in part for part in command):
             raise OSError(f"ticket {ticket.id} has no loop, and {table} argv needs {{loop}}")
+        if not planning and ticket.plan_path:
+            _check_approved_plan(ticket)
         workdir = self.workdir_root / ticket.id / assignment.id
         workdir.mkdir(parents=True, exist_ok=True)
         brief = workdir / "brief.md"

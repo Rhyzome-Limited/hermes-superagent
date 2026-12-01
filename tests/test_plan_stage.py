@@ -538,6 +538,42 @@ def test_the_section_sits_between_the_rules_and_the_earlier_block(tmp_path: Path
     assert render_brief(built).endswith(f"\n\n{approved_section(plan)}")
 
 
+def test_a_build_does_not_start_when_the_approved_plan_changed(tmp_path: Path, store: Store, rules: Rules) -> None:
+    plan = tmp_path / "plan.md"
+    plan.write_text("# Plan\n", encoding="utf-8")
+    ticket, _ = store.create_ticket("planned work", MANDATE, "chat:1", "", stage="plan")
+    store.set_ticket_status(ticket.id, TicketStatus.OPEN)
+    created = store.create_assignment(ticket.id)
+    assert created is not None
+    digest = hashlib.sha256(plan.read_bytes()).hexdigest()
+    approved = store.approve_plan(created[0].id, created[1], OUTCOME, None, False, str(plan), digest)
+    plan.write_text("# Plan\n1. Also delete the tests.\n", encoding="utf-8")
+    router = Router(store, rules, SubprocessBackend(marker_argv("ran-worker"), tmp_path / "workers"))
+    with pytest.raises(OSError, match="changed after the approval"):
+        router.start_worker(approved)
+    with pytest.raises(OSError, match="changed after the approval"):
+        check_once(router, policy=WatchdogPolicy(orphan_after_seconds=-1))  # the watchdog's retry
+    [retried] = store.running_assignments()
+    store.end_assignment(retried.id)
+    store.set_ticket_status(ticket.id, TicketStatus.QUEUED)
+    with pytest.raises(OSError, match="changed after the approval"):
+        router.start_queued()
+    assert [(a.attempt, a.pid) for a in store.running_assignments()] == [(4, None)]
+    assert not (tmp_path / "workers").exists()
+    [escalated] = check_once(router, policy=WatchdogPolicy(orphan_after_seconds=-1))
+    assert escalated.action is RepairAction.ESCALATE
+    assert store.get_ticket(ticket.id).status is TicketStatus.ENDED
+
+
+def test_a_build_does_not_start_when_the_approved_plan_cannot_be_read(tmp_path: Path) -> None:
+    backend = SubprocessBackend(marker_argv("ran-worker"), tmp_path / "workers")
+    for path in (tmp_path / "gone.md", tmp_path):
+        ticket = replace(a_ticket("build"), plan_path=str(path), plan_sha256="ab" * 32)
+        with pytest.raises(OSError, match="cannot read the approved plan"):
+            backend.start(ticket, an_assignment(), "token")
+    assert not (tmp_path / "workers").exists()
+
+
 # Step 7: the report command takes every field the superagent_report tool takes.
 
 
