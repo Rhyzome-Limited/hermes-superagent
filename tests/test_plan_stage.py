@@ -782,9 +782,12 @@ def test_a_scripted_plan_worker_then_a_scripted_build_worker(tmp_path: Path) -> 
     assert Path(ticket.plan_path).parent.parent == home / "workers" / ticket_id
     [build] = runtime.store.running_assignments()
     assert build.attempt == 2
+    wait_until(lambda: runtime.store.get_assignment(build.id).pid is not None)
 
     check_once(runtime.router, None, WatchdogPolicy(reap_grace_seconds=0))
-    assert runtime.router.backend.is_alive(build)
+    current = runtime.store.get_assignment(build.id)
+    assert (current.ticket_id, current.attempt) == (ticket_id, build.attempt)
+    assert runtime.router.backend.is_alive(current)
     assert runtime.store.get_assignment(build.id).status is AssignmentStatus.RUNNING
 
     (home / "release-build").touch()
