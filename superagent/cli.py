@@ -86,7 +86,9 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     report.add_argument("--question", default="")
     report.add_argument("--scope-class", default="", choices=["", *_SCOPE_CLASSES], help="kastle-build-loop only")
     report.add_argument("--changes", action="append", help="one change in plain words, repeat for each")
-    report.add_argument("--checks", action="append", metavar="NAME=RESULT", help="name=pass or name=fail, repeat")
+    report.add_argument(
+        "--checks", action="append", metavar="NAME=RESULT", help="name=pass, name=fail or name=false, repeat"
+    )
     report.add_argument("--links", action="append", help="one link, repeat for each")
     report.add_argument("--next-for-leo", default="", help="what Leo does next, in plain words")
     report.add_argument("--topic", default="", help="a few words on what a blocked report is about")

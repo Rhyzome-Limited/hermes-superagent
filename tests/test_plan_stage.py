@@ -393,6 +393,8 @@ def test_ready_with_a_plan_stores_it_even_when_the_build_does_not_start(
     ticket = runtime.store.get_ticket(ticket_id)
     assert ticket.plan_path == str(plan.resolve())
     assert ticket.plan_sha256 == hashlib.sha256(plan.read_bytes()).hexdigest()
+    assert (ticket.stage, ticket.status) == ("build", TicketStatus.OPEN)
+    assert runtime.store.get_assignment(workdir.name).status is AssignmentStatus.ENDED
 
 
 def test_ready_with_a_plan_stores_it_and_starts_the_build_with_no_done_message(
