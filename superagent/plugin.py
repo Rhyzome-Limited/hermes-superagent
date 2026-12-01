@@ -14,7 +14,7 @@ from typing import Any
 from .cli import run, setup_parser
 from .config import load_config
 from .digest import DigestError, build_digest, send_digest
-from .domain import Check, Loop, ReportFields, ReportState, ScopeClass, Trigger
+from .domain import Loop, ReportState, ScopeClass, Trigger
 from .framing import frame_trigger, frame_untrusted
 from .guard import (
     TOOL_CANCEL,
@@ -27,10 +27,14 @@ from .guard import (
     blocked_reason,
 )
 from .judges import LlmAssessor, LlmDriftJudge, rewrite_reply
+from .reporting import MAX_LIST_ITEMS as MAX_LIST_ITEMS
 from .reporting import NotAWorkerError, WorkerIdentity, identity_from_workdir, record_tool_activity, submit_report
+from .reporting import _text as _text
+from .reporting import _texts as _texts
+from .reporting import report_fields as report_fields
 from .router import NotAdmittedError, Outcome
 from .runtime import Runtime, open_runtime, relay_channel, tick
-from .store import MAX_REPORT_CHARS, StaleAssignmentError, Store
+from .store import StaleAssignmentError, Store
 from .style import HOW_TO_WRITE
 from .worker import ROLE_ROUTER, ROLE_WATCHDOG, ROLE_WORKER, WorkerStopError
 
@@ -44,7 +48,6 @@ WEBHOOK_SOURCE_PREFIX = "webhook:"
 # The TUI ("tui") and desktop ("desktop") surfaces are not taken.
 CLI_SOURCE = "cli"
 COMMAND_TICKET = "router"
-MAX_LIST_ITEMS = 20
 SILENT_AFTER_DISPATCH = "Code sends the ▶️ Started message as your reply. Reply with exactly [SILENT] and nothing else."
 # A Started message waits this long for the reply of the turn that dispatched it.
 STARTED_REPLY_SECONDS = 600.0
@@ -597,33 +600,6 @@ def _framed_status(line: Mapping[str, str | int]) -> dict[str, str | int]:
         if line[key]:
             framed[key] = frame_untrusted(f"{key} from the worker on {line['ticket']}", str(line[key]))
     return framed
-
-
-def report_fields(args: Mapping[str, Any]) -> ReportFields:
-    """Schema v2 from a tool call. Text is capped; a bad checks list is refused, so the worker fixes it."""
-    checks = args.get("checks") or []
-    if not isinstance(checks, list) or not all(isinstance(item, Mapping) and "name" in item for item in checks):
-        raise ValueError('checks must be a list of {"name": "...", "passed": true or false}')
-    return ReportFields(
-        outcome=_text(args.get("outcome")),
-        changes=_texts(args.get("changes")),
-        checks=tuple(Check(_text(item["name"]), item.get("passed") is True) for item in checks[:MAX_LIST_ITEMS]),
-        links=_texts(args.get("links")),
-        next_for_leo=_text(args.get("next_for_leo")),
-        topic=_text(args.get("topic")),
-        lessons=_texts(args.get("lessons"))[:2],
-        details=_text(args.get("details")),
-        approve=args.get("approve") is True,
-    )
-
-
-def _text(value: object) -> str:
-    return str(value or "")[:MAX_REPORT_CHARS]
-
-
-def _texts(value: object) -> tuple[str, ...]:
-    items = [value] if isinstance(value, str) else value if isinstance(value, list) else []
-    return tuple(text for item in items[:MAX_LIST_ITEMS] if (text := _text(item).strip()))
 
 
 def _send_now(runtime: Runtime, channel: str) -> None:

@@ -8,7 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .connectors import ConnectorConfigError, ConnectorSpec, duration, parse_specs
-from .domain import DEFAULT_MAX_RUNNING
+from .domain import DEFAULT_LOOP, DEFAULT_MAX_RUNNING, Loop
 from .gate import Rules, RulesError, parse_rules
 from .watchdog import WatchdogPolicy
 
@@ -29,6 +29,7 @@ _KNOWN_KEYS = {
         "tick",
         "connectors",
         "brief",
+        "plan",
     },
     "sources": {"policy", "allow", "bots", "pass_strangers", "notify", "via_router"},
     "semantic": {"name", "text", "mode"},
@@ -39,6 +40,7 @@ _KNOWN_KEYS = {
     "brief": {"hour", "timezone", "stale_after"},
     "heartbeat": {"argv"},
     "tick": {"deadline_seconds", "alert_after_seconds"},
+    "plan": {"argv", "loops"},
 }
 
 
@@ -61,6 +63,9 @@ class Config:
     brief_hour: int = 8
     brief_timezone: str = "UTC"
     stale_after_seconds: float = 3 * 86400.0
+    # No plan argv: no ticket has a plan stage, and every ticket starts the build worker as before.
+    plan_argv: tuple[str, ...] = ()
+    plan_loops: tuple[str, ...] = (DEFAULT_LOOP.value,)
 
 
 class ConfigError(ValueError):
@@ -126,6 +131,7 @@ def parse_config(raw: str) -> Config:
     heartbeat = _table(data, "heartbeat").get("argv", [])
     if not isinstance(heartbeat, list) or not all(isinstance(part, str) for part in heartbeat):
         raise ConfigError("[heartbeat] argv must be a list of strings")
+    plan_argv, plan_loops = _plan(_table(data, "plan"))
     return Config(
         rules,
         worker_argv,
@@ -143,7 +149,25 @@ def parse_config(raw: str) -> Config:
         brief_timezone=str(timezone),
         stale_after_seconds=stale_after,
         max_running=max_running,
+        plan_argv=plan_argv,
+        plan_loops=plan_loops,
     )
+
+
+def _plan(section: dict[str, object]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    argv = section.get("argv", [])
+    if "argv" in section and (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(part, str) for part in argv)
+        or "{brief}" not in " ".join(argv)
+    ):
+        raise ConfigError("[plan] argv must be a list of strings that references {brief}: the file holding the task")
+    loops = section.get("loops", [DEFAULT_LOOP.value])
+    known = {loop.value for loop in Loop}
+    if not isinstance(loops, list) or not all(isinstance(loop, str) and loop in known for loop in loops):
+        raise ConfigError(f"[plan] loops must be a list of loops from {', '.join(sorted(known))}")
+    return tuple(argv), tuple(loops)  # type: ignore[arg-type]
 
 
 def _table(data: dict[str, object], name: str) -> dict[str, object]:
@@ -168,7 +192,7 @@ def _reject_unknown_keys(data: dict[str, object]) -> None:
     for rule in data.get("semantic") or []:  # type: ignore[attr-defined]
         if unknown := set(rule) - _KNOWN_KEYS["semantic"]:
             problems.append(f"unknown keys in [[semantic]]: {sorted(unknown)}")
-    for section in ("worker", "outbound", "digest", "channels", "heartbeat", "tick", "brief"):
+    for section in ("worker", "outbound", "digest", "channels", "heartbeat", "tick", "brief", "plan"):
         body = data.get(section) or {}
         if not isinstance(body, dict):
             problems.append(f"[{section}] must be a table")

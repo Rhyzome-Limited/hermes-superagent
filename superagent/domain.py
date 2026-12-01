@@ -46,6 +46,13 @@ DEFAULT_LOOP = Loop.CLAUDE_ASSISTED
 DEFAULT_MAX_RUNNING = 4
 
 
+class Stage(StrEnum):
+    """A ticket with a plan stage runs a plan worker first. Its build worker starts only from the approved plan."""
+
+    PLAN = "plan"
+    BUILD = "build"
+
+
 class ScopeClass(StrEnum):
     IN_SCOPE = "in-scope"
     LEO_GATED = "leo-gated"
@@ -105,6 +112,9 @@ class Ticket:
     title: str = ""
     done_when: str = ""
     created_at: float = 0.0
+    stage: str = Stage.BUILD.value
+    plan_path: str = ""
+    plan_sha256: str = ""
 
 
 @dataclass(frozen=True)

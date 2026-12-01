@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from .domain import Assignment, Ticket
+from .domain import Assignment, Stage, Ticket
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,12 @@ class WorkerBackend(Protocol):
 
 def render_brief(ticket: Ticket, context: str = "") -> str:
     earlier = f"\n## Earlier on this task\n{context}\n" if context else ""
+    approved = (
+        f"\n## Approved plan\nPath: {ticket.plan_path}\nsha256: {ticket.plan_sha256}\n"
+        "Build from this plan. Do not write another plan. Do not ask for plan approval.\n"
+        if ticket.plan_path
+        else ""
+    )
     return (
         "You are a worker. You execute this one task and nothing else.\n\n"
         f"## Task\n{ticket.goal}\n\n"
@@ -65,15 +72,37 @@ def render_brief(ticket: Ticket, context: str = "") -> str:
         "in each sentence. SHAs, run ids and logs go in details. summary is the old name of details.\n"
         "- To park for an approval, such as a plan, report blocked with approve true, a short question such as "
         "'Approve the plan for <task>?', and the plan and its path in details.\n"
+        f"{approved}{earlier}"
+    )
+
+
+def render_plan_brief(ticket: Ticket, context: str = "") -> str:
+    """The brief of a plan assignment: the task unchanged, the plan rules and the earlier block."""
+    earlier = f"\n## Earlier on this task\n{context}\n" if context else ""
+    return (
+        "You are a plan worker. You write the plan for this one task and nothing else.\n\n"
+        f"## Task\n{ticket.goal}\n\n"
+        "## Rules\n"
+        "- Write a plan and a mandate for this task in one file.\n"
+        "- Report through the report command, run in this directory: superagent report --state ready "
+        "--plan <file> when the plan is written, or blocked with one question, or failed.\n"
+        "- Change no file of the repository.\n"
         f"{earlier}"
     )
 
 
 def write_identity(
-    workdir: Path, ticket_id: str, assignment_id: str, token: str, attempt: int, loop: str = "", home: str = ""
+    workdir: Path,
+    ticket_id: str,
+    assignment_id: str,
+    token: str,
+    attempt: int,
+    loop: str = "",
+    home: str = "",
+    stage: str = "",
 ) -> None:
-    """Write the worker's credentials and what its tools may read: its ticket, loop and the absolute shared home.
-    Readers take the fields they need and never print the file, since it holds the token."""
+    """Write the worker's credentials and what its tools may read: its ticket, loop, stage and the absolute shared
+    home. Readers take the fields they need and never print the file, since it holds the token."""
     descriptor = os.open(workdir / IDENTITY_FILENAME, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
     identity = {
         "assignment": assignment_id,
@@ -83,6 +112,8 @@ def write_identity(
         "loop": loop,
         "home": home,
     }
+    if stage:
+        identity["stage"] = stage
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
         json.dump(identity, file)
 
@@ -283,6 +314,18 @@ def _tree_exited_within(group: int | None, tree: Mapping[int, str], seconds: flo
         time.sleep(_STOP_POLL_SECONDS)
 
 
+def _check_approved_plan(ticket: Ticket) -> None:
+    """Refuse to start a build when its approved plan file is gone or changed after the approval."""
+    try:
+        digest = hashlib.sha256(Path(ticket.plan_path).read_bytes()).hexdigest()
+    except OSError as error:
+        raise OSError(
+            f"cannot read the approved plan {ticket.plan_path}: {error.strerror}, so the build does not start"
+        ) from error
+    if digest != ticket.plan_sha256:
+        raise OSError(f"the approved plan {ticket.plan_path} changed after the approval, so the build does not start")
+
+
 def is_same_process(pid: int, started_at: float) -> bool:
     process_start = _process_started_at(pid)
     return process_start is not None and abs(process_start - started_at) <= _PID_START_TOLERANCE_SECONDS
@@ -294,28 +337,35 @@ class SubprocessBackend:
         argv: Sequence[str],
         workdir_root: Path,
         extra_env: Mapping[str, str] | None = None,
+        plan_argv: Sequence[str] = (),
     ) -> None:
         self.argv = list(argv)
+        self.plan_argv = list(plan_argv)
         self.workdir_root = workdir_root
         self.extra_env = dict(extra_env or {})
         # Called once a worker this process started has exited, so a queued ticket can take its slot.
         self.on_exit: Callable[[], object] | None = None
 
     def start(self, ticket: Ticket, assignment: Assignment, token: str, context: str = "") -> int:
-        if not self.argv:
-            raise OSError("no [worker] argv is configured, so no worker can start")
-        if not ticket.loop and any("{loop}" in part for part in self.argv):
-            raise OSError(f"ticket {ticket.id} has no loop, and [worker] argv needs {{loop}}")
+        planning = ticket.stage == Stage.PLAN
+        table = "[plan]" if planning else "[worker]"
+        command = self.plan_argv if planning else self.argv
+        if not command:
+            raise OSError(f"no {table} argv is configured, so no worker can start")
+        if not ticket.loop and any("{loop}" in part for part in command):
+            raise OSError(f"ticket {ticket.id} has no loop, and {table} argv needs {{loop}}")
+        if not planning and ticket.plan_path:
+            _check_approved_plan(ticket)
         workdir = self.workdir_root / ticket.id / assignment.id
         workdir.mkdir(parents=True, exist_ok=True)
         brief = workdir / "brief.md"
-        brief.write_text(render_brief(ticket, context), encoding="utf-8")
+        brief.write_text((render_plan_brief if planning else render_brief)(ticket, context), encoding="utf-8")
         home = str(self.workdir_root.resolve().parent)
-        write_identity(workdir, ticket.id, assignment.id, token, assignment.attempt, ticket.loop, home)
+        write_identity(workdir, ticket.id, assignment.id, token, assignment.attempt, ticket.loop, home, ticket.stage)
         env = {name: os.environ[name] for name in _INHERITED_ENV if name in os.environ}
         env.update(self.extra_env)
         values = {"brief": str(brief), "loop": ticket.loop, "ticket": ticket.id}
-        argv = [_ARGV_PLACEHOLDER.sub(lambda match: values[match.group(1)], part) for part in self.argv]
+        argv = [_ARGV_PLACEHOLDER.sub(lambda match: values[match.group(1)], part) for part in command]
         with (workdir / "worker.log").open("ab") as log:
             process = subprocess.Popen(
                 argv,
