@@ -21,6 +21,7 @@ from superagent.domain import (
     Check,
     Mandate,
     RepairAction,
+    Report,
     ReportFields,
     ReportState,
     Strength,
@@ -639,6 +640,32 @@ def test_a_watchdog_restart_of_a_plan_assignment_starts_stage_plan_again(store: 
     assert backend.stopped == [assignment.id]
     [restarted] = store.running_assignments()
     assert (restarted.attempt, store.get_ticket(ticket_id).stage) == (2, "plan")
+
+
+def test_a_restart_recorded_after_the_plan_approval_leaves_the_build_its_restart(store: Store, rules: Rules) -> None:
+    backend = StageBackend()
+    router = Router(store, rules, backend, plan_loops=PLAN_LOOPS)
+    ticket_id = request(router, 1)
+    [(_, plan_id, token)] = backend.started
+    store.add_report(plan_id, token, ReportState.PROGRESS, "Planning.")
+
+    class ApprovingJudge:
+        """Approves the plan while the check judges it, so the check records a restart for an ended assignment."""
+
+        def judge(self, goal: str, reports: tuple[Report, ...]) -> Judgement:
+            router.start_worker(store.approve_plan(plan_id, token, OUTCOME, None, False, "/p.md", "ab" * 32))
+            return Judgement(Verdict.DRIFTING, "the plan drifts")
+
+    [late] = check_once(router, ApprovingJudge(), WatchdogPolicy(nudge_budget=0))
+    assert (late.assignment_id, late.action) == (plan_id, RepairAction.RESTART)
+    assert backend.stopped == [] and backend.stages == ["plan", "build"]
+    assert store.repair_count(ticket_id, RepairAction.RESTART) == 0
+    backend.alive = False
+    [build_restart] = check_once(router)
+    assert build_restart.action is RepairAction.RESTART
+    assert store.repair_count(ticket_id, RepairAction.RESTART) == 1
+    [escalated] = check_once(router)
+    assert escalated.action is RepairAction.ESCALATE
 
 
 # Step 9: end to end, a scripted plan worker and then a scripted build worker, as real processes.

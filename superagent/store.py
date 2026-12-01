@@ -917,10 +917,18 @@ class Store:
             )
 
     def repair_count(self, ticket_id: str, action: RepairAction) -> int:
+        # A restart counts only when its check ended the assignment. An assignment that ended before the event, or
+        # by the last resume (a plan approval ends the plan assignment at resumed_at), restarted nothing.
+        ended_elsewhere = (
+            " AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.id = e.assignment_id "
+            "AND (a.ended_at < e.at OR a.ended_at <= COALESCE(t.resumed_at, 0)))"
+            if action is RepairAction.RESTART
+            else ""
+        )
         with self._connect() as connection:
             row = connection.execute(
                 "SELECT COUNT(*) AS n FROM watchdog_events e JOIN tickets t ON t.id = e.ticket_id "
-                "WHERE e.ticket_id = ? AND e.action = ? AND e.at >= COALESCE(t.resumed_at, 0)",
+                "WHERE e.ticket_id = ? AND e.action = ? AND e.at >= COALESCE(t.resumed_at, 0)" + ended_elsewhere,
                 (ticket_id, action.value),
             ).fetchone()
         return int(row["n"])
