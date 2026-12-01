@@ -30,6 +30,7 @@ from superagent.domain import (
     Verdict,
 )
 from superagent.gate import Rules
+from superagent.reporting import identity_from_workdir, submit_report
 from superagent.router import Outcome, Router
 from superagent.runtime import Runtime, open_runtime
 from superagent.store import _MIGRATIONS, _SCHEMA, Store
@@ -333,7 +334,7 @@ def test_a_ready_report_with_no_usable_plan_file_is_refused_and_changes_nothing(
     (workdir / "empty.md").write_text("", encoding="utf-8")
     (workdir / "blank.md").write_text(" \n\t\n", encoding="utf-8")
     for plan in ([], ["--plan", "missing.md"], ["--plan", "empty.md"], ["--plan", "blank.md"], ["--plan", "."]):
-        assert report(monkeypatch, workdir, "--state", "ready", *plan) == 1
+        assert report(monkeypatch, workdir, "--state", "ready", "--outcome", OUTCOME, *plan) == 1
         assert "plan" in capsys.readouterr().err
         assert_nothing_changed(runtime, ticket_id, workdir)
     assert not list((runtime.home / "workers" / ticket_id).glob("*/ran-worker"))
@@ -358,6 +359,40 @@ def test_plan_is_refused_on_a_build_ticket(tmp_path: Path, monkeypatch: pytest.M
     ticket = runtime.store.get_ticket(ticket_id)
     assert (ticket.stage, ticket.status, ticket.plan_path) == ("build", TicketStatus.OPEN, "")
     assert runtime.store.ticket_reports(ticket_id) == []
+
+
+def test_the_store_refuses_to_approve_a_plan_on_a_build_ticket(store: Store) -> None:
+    ticket, _ = store.create_ticket("build work", MANDATE, "chat:1", "")
+    store.set_ticket_status(ticket.id, TicketStatus.OPEN)
+    created = store.create_assignment(ticket.id)
+    assert created is not None
+    assignment, token = created
+    with pytest.raises(ValueError, match="not plan"):
+        store.approve_plan(assignment.id, token, OUTCOME, ReportFields(outcome=OUTCOME), False, "/p.md", "ab" * 32)
+    assert store.get_assignment(assignment.id).status is AssignmentStatus.RUNNING
+    assert store.ticket_reports(ticket.id) == []
+    after = store.get_ticket(ticket.id)
+    assert (after.stage, after.plan_path, after.plan_sha256) == ("build", "", "")
+
+
+def test_ready_with_a_plan_stores_it_even_when_the_build_does_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = plan_home(tmp_path)
+    ticket_id, workdir = plan_ticket(runtime)
+    plan = workdir / "plan.md"
+    plan.write_text("# Plan\n", encoding="utf-8")
+
+    def broken(home: Path) -> Runtime:
+        raise RuntimeError("no runtime")
+
+    monkeypatch.setattr("superagent.runtime.open_runtime", broken)
+    identity = identity_from_workdir(workdir)
+    result = submit_report(identity, ReportState.READY, "", fields=ReportFields(outcome=OUTCOME), plan=plan)
+    assert result == {"reported": "ready", "inputs": [], "stage": "build"}
+    ticket = runtime.store.get_ticket(ticket_id)
+    assert ticket.plan_path == str(plan.resolve())
+    assert ticket.plan_sha256 == hashlib.sha256(plan.read_bytes()).hexdigest()
 
 
 def test_ready_with_a_plan_stores_it_and_starts_the_build_with_no_done_message(

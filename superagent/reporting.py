@@ -104,7 +104,7 @@ def submit_report(
 
         try:
             open_runtime(identity.db_path.parent).router.start_worker(ticket)
-        except OSError:
+        except Exception:  # the plan is stored: the watchdog's orphan repair starts the build later
             logger.exception("the plan of %s is approved but its build did not start, the watchdog retries", ticket.id)
         # Inputs that wait belong to the build worker, so this report takes none.
         return {"reported": state.value, "inputs": [], "stage": ticket.stage}
