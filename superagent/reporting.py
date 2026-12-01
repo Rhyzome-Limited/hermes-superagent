@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from .config import DB_FILENAME, WORKDIRS_DIRNAME
-from .domain import HUMAN_FACING_REPORT_STATES, ReportFields, ReportState
-from .store import Store
+from .domain import HUMAN_FACING_REPORT_STATES, Check, ReportFields, ReportState, Stage
+from .store import MAX_REPORT_CHARS, Store
 from .style import Problem, check_field
 from .worker import IDENTITY_FILENAME
 
@@ -22,6 +24,7 @@ CHANGE_WORDS = 15
 QUESTION_WORDS = 25
 TOPIC_WORDS = 4
 CHECK_NAME_WORDS = 5
+MAX_LIST_ITEMS = 20
 
 
 @dataclass(frozen=True)
@@ -60,11 +63,17 @@ def submit_report(
     question: str = "",
     scope_class: str = "",
     fields: ReportFields | None = None,
+    plan: Path | None = None,
 ) -> dict[str, object]:
     fields = fields or ReportFields()
     if summary and not fields.details:
         fields = replace(fields, details=summary)  # summary is the old name of details (tuning plan A.1)
     store = Store(identity.db_path)
+    # Every refusal of the plan comes before the style check and before any write, so it changes nothing.
+    approving = state is ReportState.READY and store.get_ticket(identity.ticket_id).stage == Stage.PLAN
+    if plan is not None and not approving:
+        raise ValueError("--plan goes only with a ready report from a plan assignment, report refused")
+    plan_path, plan_sha256 = _read_plan(plan) if approving else ("", "")
     problems = check_report(state, fields, question) if state in HUMAN_FACING_REPORT_STATES else []
     if problems:
         refusals = store.refuse_style(identity.assignment_id, identity.token, MAX_STYLE_REFUSALS)
@@ -86,6 +95,19 @@ def submit_report(
             " ".join(problems),
         )
     machine_text = "\n".join(part for part in (fields.outcome, fields.details) if part)
+    if approving:
+        ticket = store.approve_plan(
+            identity.assignment_id, identity.token, machine_text, fields, bool(problems), plan_path, plan_sha256
+        )
+        # A local import: runtime imports router, and router must not load with this module.
+        from .runtime import open_runtime
+
+        try:
+            open_runtime(identity.db_path.parent).router.start_worker(ticket)
+        except OSError:
+            logger.exception("the plan of %s is approved but its build did not start, the watchdog retries", ticket.id)
+        # Inputs that wait belong to the build worker, so this report takes none.
+        return {"reported": state.value, "inputs": [], "stage": ticket.stage}
     store.add_report(
         identity.assignment_id,
         identity.token,
@@ -104,6 +126,20 @@ def submit_report(
     if scope_class:
         result["scope_class"] = store.get_ticket(identity.ticket_id).scope_class
     return result
+
+
+def _read_plan(plan: Path | None) -> tuple[str, str]:
+    """The absolute path and sha256 of the plan file, read here so the worker cannot misstate either."""
+    if plan is None:
+        raise ValueError("a ready report from a plan assignment needs --plan <file>, report refused")
+    path = plan.resolve()
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read the plan file {path}: {error.strerror}, report refused") from error
+    if not data.strip():
+        raise ValueError(f"the plan file {path} is empty, report refused")
+    return str(path), hashlib.sha256(data).hexdigest()
 
 
 def check_report(state: ReportState, fields: ReportFields, question: str) -> list[str]:
@@ -129,6 +165,33 @@ def check_report(state: ReportState, fields: ReportFields, question: str) -> lis
 
 def _sentence(text: str) -> str:
     return text if text.endswith(".") else f"{text}."
+
+
+def report_fields(args: Mapping[str, Any]) -> ReportFields:
+    """Schema v2 from a tool call. Text is capped; a bad checks list is refused, so the worker fixes it."""
+    checks = args.get("checks") or []
+    if not isinstance(checks, list) or not all(isinstance(item, Mapping) and "name" in item for item in checks):
+        raise ValueError('checks must be a list of {"name": "...", "passed": true or false}')
+    return ReportFields(
+        outcome=_text(args.get("outcome")),
+        changes=_texts(args.get("changes")),
+        checks=tuple(Check(_text(item["name"]), item.get("passed") is True) for item in checks[:MAX_LIST_ITEMS]),
+        links=_texts(args.get("links")),
+        next_for_leo=_text(args.get("next_for_leo")),
+        topic=_text(args.get("topic")),
+        lessons=_texts(args.get("lessons"))[:2],
+        details=_text(args.get("details")),
+        approve=args.get("approve") is True,
+    )
+
+
+def _text(value: object) -> str:
+    return str(value or "")[:MAX_REPORT_CHARS]
+
+
+def _texts(value: object) -> tuple[str, ...]:
+    items = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return tuple(text for item in items[:MAX_LIST_ITEMS] if (text := _text(item).strip()))
 
 
 def record_tool_activity(identity: WorkerIdentity, tool_name: str, args: object, result: object) -> None:

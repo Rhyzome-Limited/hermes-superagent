@@ -22,6 +22,7 @@ from .domain import (
     Report,
     ReportFields,
     ReportState,
+    Stage,
     Strength,
     Ticket,
     TicketStatus,
@@ -150,12 +151,19 @@ class NotAdmittedError(PermissionError):
 
 class Router:
     def __init__(
-        self, store: Store, rules: Rules, backend: WorkerBackend, max_running: int = DEFAULT_MAX_RUNNING
+        self,
+        store: Store,
+        rules: Rules,
+        backend: WorkerBackend,
+        max_running: int = DEFAULT_MAX_RUNNING,
+        plan_loops: frozenset[str] = frozenset(),
     ) -> None:
         self.store = store
         self.rules = rules
         self.backend = backend
         self.max_running = max_running
+        # A new ticket on one of these loops starts in stage plan. Empty when [plan] argv is not set.
+        self.plan_loops = plan_loops
 
     def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True) -> Disposition:
         decision = gate(trigger, self.rules)
@@ -325,6 +333,7 @@ class Router:
                     "goal": shorten(ticket.goal),
                     "loop": ticket.loop,
                     "status": ticket.status.value,
+                    "stage": ticket.stage,
                     "state": reports[-1].state.value if reports else "starting",
                     "question": reports[-1].question if waiting else "",
                     "topic": fields.topic if fields else "",
@@ -387,6 +396,7 @@ class Router:
         return started
 
     def _launch(self, ticket: Ticket, assignment: Assignment, token: str) -> Assignment:
+        ticket = self.store.get_ticket(ticket.id)  # the stored stage, never a stale copy, picks the worker
         pending = self.store.pending_inputs(ticket.id)
         reports = self.store.ticket_reports(ticket.id)
         parts = [text for _, _, text, _ in pending]
@@ -422,8 +432,9 @@ class Router:
         mandate = Mandate(self.rules.version, goal, strength, trigger.actor, trigger.source, trigger.id)
         source = self.rules.sources.get(trigger.source)
         channel = source.notify if source is not None and source.notify else trigger.channel
+        stage = (Stage.PLAN if loop.value in self.plan_loops else Stage.BUILD).value
         ticket, created = self.store.create_ticket(
-            goal, mandate, channel, trigger.thread, loop.value, repo, title=title, done_when=done_when
+            goal, mandate, channel, trigger.thread, loop.value, repo, title=title, done_when=done_when, stage=stage
         )
         if not created:
             return ticket
@@ -602,4 +613,6 @@ def _ticket_state(line: Mapping[str, object]) -> str:
         return f"needs you. {_sentence(str(line['topic']))}" if line["topic"] else "needs you."
     if line["status"] == TicketStatus.QUEUED.value:
         return "queued."
+    if line.get("stage") == Stage.PLAN:
+        return f"planning for {line['minutes']} min."
     return f"running for {line['minutes']} min."

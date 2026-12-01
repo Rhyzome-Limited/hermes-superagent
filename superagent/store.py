@@ -26,6 +26,7 @@ from .domain import (
     ReportFields,
     ReportState,
     ScopeClass,
+    Stage,
     Strength,
     Ticket,
     TicketStatus,
@@ -105,6 +106,10 @@ _MIGRATIONS = (
     "ALTER TABLE reports ADD COLUMN fields TEXT",
     "ALTER TABLE reports ADD COLUMN style_fail INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE assignments ADD COLUMN style_refusals INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tickets ADD COLUMN plan_path TEXT",
+    "ALTER TABLE tickets ADD COLUMN plan_sha256 TEXT",
+    # Every ticket from before the plan stage is in stage build.
+    "ALTER TABLE tickets ADD COLUMN stage TEXT NOT NULL DEFAULT 'build'",
 )
 SEND_RETRY_BASE_SECONDS = 60.0
 SEND_RETRY_CAP_SECONDS = 1800.0
@@ -246,13 +251,14 @@ class Store:
         *,
         title: str = "",
         done_when: str = "",
+        stage: str = Stage.BUILD.value,
     ) -> tuple[Ticket, bool]:
         ticket_id = f"tk-{secrets.token_hex(4)}"
         now = time.time()
         with self._connect() as connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO tickets (id, goal, mandate, channel, status, created_at, trigger_id, loop, "
-                "repo, title, done_when) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "repo, title, done_when, stage) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ticket_id,
                     goal,
@@ -265,13 +271,14 @@ class Store:
                     repo,
                     title,
                     done_when,
+                    stage,
                 ),
             )
             if cursor.rowcount == 1:
                 if thread:
                     connection.execute("INSERT INTO subscriptions VALUES (?,?)", (thread, ticket_id))
                 ticket = Ticket(
-                    ticket_id, goal, mandate, channel, TicketStatus.OPEN, loop, repo, "", title, done_when, now
+                    ticket_id, goal, mandate, channel, TicketStatus.OPEN, loop, repo, "", title, done_when, now, stage
                 )
                 return ticket, True
             row = connection.execute("SELECT * FROM tickets WHERE trigger_id = ?", (mandate.trigger_id,)).fetchone()
@@ -481,6 +488,53 @@ class Store:
                 connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (status.value, row["ticket_id"]))
         return Report(assignment_id, row["ticket_id"], state, summary, question, now, fields, style_fail)
 
+    def approve_plan(
+        self,
+        assignment_id: str,
+        token: str,
+        summary: str,
+        fields: ReportFields | None,
+        style_fail: bool,
+        plan_path: str,
+        plan_sha256: str,
+    ) -> Ticket:
+        """Take the ready report of a plan assignment: store the plan, end the assignment and move the ticket to
+        stage build. The ticket stays open for its build worker. The report is stored as relayed, since the plan
+        alone is no result to tell anyone."""
+        now = time.time()
+        with self._connect() as connection:
+            row = _running_assignment(connection, assignment_id, token)
+            ticket_id = row["ticket_id"]
+            stage = connection.execute("SELECT stage FROM tickets WHERE id = ?", (ticket_id,)).fetchone()["stage"]
+            if stage != Stage.PLAN.value:
+                raise ValueError(f"ticket {ticket_id} is in stage {stage}, not plan, so --plan is refused")
+            connection.execute(
+                "INSERT INTO reports (assignment_id, ticket_id, state, summary, question, at, fields, style_fail, "
+                "relayed_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    assignment_id,
+                    ticket_id,
+                    ReportState.READY.value,
+                    summary[:MAX_REPORT_CHARS],
+                    "",
+                    now,
+                    _json(fields),
+                    int(style_fail),
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE assignments SET status = ?, ended_at = ? WHERE id = ?",
+                (AssignmentStatus.ENDED.value, now, assignment_id),
+            )
+            # resumed_at starts a new restart budget for the build, and marks the plan report as not final.
+            connection.execute(
+                "UPDATE tickets SET stage = ?, plan_path = ?, plan_sha256 = ?, resumed_at = ? WHERE id = ?",
+                (Stage.BUILD.value, plan_path, plan_sha256, now, ticket_id),
+            )
+            ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        return _ticket_from_row(ticket)
+
     def refuse_style(self, assignment_id: str, token: str, limit: int) -> int | None:
         """Count one report refused for its wording and return the count. None once `limit` were refused: that
         report goes through."""
@@ -548,9 +602,20 @@ class Store:
     def final_reports_since(self, since: float) -> list[tuple[DigestItem, ReportState]]:
         with self._connect() as connection:
             rows = connection.execute(
+                # A ticket with no plan reads as before. A plan approval leaves its ticket open after a ready report
+                # and sets resumed_at to that report's time, so for a ticket with a plan only an ended ticket's
+                # reports from after the last resume are results.
                 "SELECT r.ticket_id, r.state, r.summary, t.goal FROM reports r JOIN tickets t ON t.id = r.ticket_id "
-                "WHERE r.at >= ? AND r.state IN (?,?,?) ORDER BY r.seq",
-                (since, ReportState.READY.value, ReportState.FAILED.value, ReportState.DROPPED.value),
+                "WHERE r.at >= ? AND r.state IN (?,?,?) "
+                "AND (t.plan_sha256 IS NULL OR (t.status = ? AND r.at > COALESCE(t.resumed_at, 0))) "
+                "ORDER BY r.seq",
+                (
+                    since,
+                    ReportState.READY.value,
+                    ReportState.FAILED.value,
+                    ReportState.DROPPED.value,
+                    TicketStatus.ENDED.value,
+                ),
             ).fetchall()
         return [(DigestItem(row["ticket_id"], row["goal"], row["summary"]), ReportState(row["state"])) for row in rows]
 
@@ -985,6 +1050,9 @@ def _ticket_from_row(row: sqlite3.Row) -> Ticket:
         row["title"] or "",
         row["done_when"] or "",
         row["created_at"],
+        row["stage"],
+        row["plan_path"] or "",
+        row["plan_sha256"] or "",
     )
 
 

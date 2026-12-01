@@ -16,15 +16,16 @@ from .agents import ATTENTION_STATES, HOOK_SCRIPT, SessionState, settings_block
 from .brief import BriefSettings, build_brief
 from .config import DB_FILENAME
 from .digest import build_digest, send_digest
-from .domain import ReportFields, ReportState, ScopeClass, Trigger
+from .domain import ReportState, ScopeClass, Trigger
 from .ledger import Item, ItemState, Ledger, LedgerError
-from .reporting import identity_from_workdir, submit_report
+from .reporting import identity_from_workdir, report_fields, submit_report
 from .router import Assessor
 from .runtime import open_runtime, save_brief, tick
 from .watchdog import DriftJudge
 
 _WORKER_STATES = [state.value for state in ReportState]
 _SCOPE_CLASSES = [item.value for item in ScopeClass]
+_CHECK_RESULTS = {"pass": True, "fail": False, "false": False}
 
 
 def setup_parser(parser: argparse.ArgumentParser) -> None:
@@ -84,6 +85,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     report.add_argument("--summary", default="", help="old name of --details")
     report.add_argument("--question", default="")
     report.add_argument("--scope-class", default="", choices=["", *_SCOPE_CLASSES], help="kastle-build-loop only")
+    report.add_argument("--changes", action="append", help="one change in plain words, repeat for each")
+    report.add_argument("--checks", action="append", metavar="NAME=RESULT", help="name=pass or name=fail, repeat")
+    report.add_argument("--links", action="append", help="one link, repeat for each")
+    report.add_argument("--next-for-leo", default="", help="what Leo does next, in plain words")
+    report.add_argument("--topic", default="", help="a few words on what a blocked report is about")
+    report.add_argument("--lessons", action="append", help="one lesson, repeat for each; never reaches chat")
+    report.add_argument("--approve", action="store_true", help="blocked only: Leo answers by approving")
+    report.add_argument("--plan", type=Path, default=None, help="plan assignment only: the plan file, with ready")
 
 
 def run(
@@ -101,7 +110,8 @@ def run(
                 args.summary,
                 args.question,
                 args.scope_class,
-                ReportFields(outcome=args.outcome, details=args.details),
+                report_fields(_report_args(args)),
+                plan=args.plan,
             )
         except ValueError as error:
             print(json.dumps({"error": str(error)}), file=sys.stderr)
@@ -286,6 +296,27 @@ def run_ledger(args: argparse.Namespace, ledger: Ledger) -> int:
         return 1
     print(json.dumps({"item": item.handle, "state": item.state.value, "snoozed_until": item.snoozed_until}))
     return 0
+
+
+def _report_args(args: argparse.Namespace) -> dict[str, object]:
+    """The report options as the arguments of the superagent_report tool, so both build the fields one way."""
+    checks = []
+    for check in args.checks or []:
+        name, _, result = check.rpartition("=")
+        if not name.strip() or result not in _CHECK_RESULTS:
+            raise ValueError(f"--checks takes name=pass, name=fail or name=false, got {check!r}")
+        checks.append({"name": name, "passed": _CHECK_RESULTS[result]})
+    return {
+        "outcome": args.outcome,
+        "details": args.details,
+        "changes": args.changes,
+        "checks": checks,
+        "links": args.links,
+        "next_for_leo": args.next_for_leo,
+        "topic": args.topic,
+        "lessons": args.lessons,
+        "approve": args.approve,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
