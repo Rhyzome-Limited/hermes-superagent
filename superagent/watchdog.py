@@ -110,7 +110,7 @@ def apply_repair(
         return
     router.backend.stop(assignment)
     if action is RepairAction.RESTART:
-        router.start_worker(ticket)
+        router.start_worker(ticket, end_on_failure=True)
         return
     router.store.end_ticket(ticket.id)
 
@@ -181,7 +181,7 @@ def _repair_orphan(router: Router, ticket: Ticket, policy: WatchdogPolicy) -> Ch
     action = RepairAction.RESTART if restarts < policy.restart_budget else RepairAction.ESCALATE
     router.store.add_watchdog_event(_NO_ASSIGNMENT, ticket.id, Verdict.STUCK.value, action, reason)
     if action is RepairAction.RESTART:
-        router.start_worker(ticket)
+        router.start_worker(ticket, end_on_failure=True)
     else:
         router.store.end_ticket(ticket.id)
     return CheckResult(_NO_ASSIGNMENT, ticket.id, Verdict.STUCK, action, reason)

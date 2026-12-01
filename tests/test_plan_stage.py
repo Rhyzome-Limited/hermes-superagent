@@ -551,18 +551,38 @@ def test_a_build_does_not_start_when_the_approved_plan_changed(tmp_path: Path, s
     router = Router(store, rules, SubprocessBackend(marker_argv("ran-worker"), tmp_path / "workers"))
     with pytest.raises(OSError, match="changed after the approval"):
         router.start_worker(approved)
-    with pytest.raises(OSError, match="changed after the approval"):
-        check_once(router, policy=WatchdogPolicy(orphan_after_seconds=-1))  # the watchdog's retry
-    [retried] = store.running_assignments()
-    store.end_assignment(retried.id)
-    store.set_ticket_status(ticket.id, TicketStatus.QUEUED)
-    with pytest.raises(OSError, match="changed after the approval"):
-        router.start_queued()
-    assert [(a.attempt, a.pid) for a in store.running_assignments()] == [(4, None)]
-    assert not (tmp_path / "workers").exists()
-    [escalated] = check_once(router, policy=WatchdogPolicy(orphan_after_seconds=-1))
-    assert escalated.action is RepairAction.ESCALATE
+    [restarted] = check_once(router, policy=WatchdogPolicy(orphan_after_seconds=-1))  # the watchdog's retry
+    assert restarted.action is RepairAction.RESTART
+    assert store.running_assignments() == []
     assert store.get_ticket(ticket.id).status is TicketStatus.ENDED
+    assert "changed after the approval" in store.ticket_reports(ticket.id)[-1].summary
+    assert not (tmp_path / "workers").exists()
+
+
+def test_a_queued_build_that_cannot_start_ends_and_the_next_one_starts(
+    tmp_path: Path, store: Store, rules: Rules
+) -> None:
+    plan = tmp_path / "plan.md"
+    plan.write_text("# Plan\n", encoding="utf-8")
+    first, _ = store.create_ticket("planned work", MANDATE, "chat:1", "", stage="plan")
+    store.set_ticket_status(first.id, TicketStatus.OPEN)
+    created = store.create_assignment(first.id)
+    assert created is not None
+    digest = hashlib.sha256(plan.read_bytes()).hexdigest()
+    store.approve_plan(created[0].id, created[1], OUTCOME, None, False, str(plan), digest)
+    plan.unlink()
+    second, _ = store.create_ticket("other work", replace(MANDATE, trigger_id="t2"), "chat:2", "")
+    for queued in (first, second):
+        store.set_ticket_status(queued.id, TicketStatus.QUEUED)
+    router = Router(store, rules, SubprocessBackend(marker_argv("ran-worker"), tmp_path / "workers"))
+    [started] = router.start_queued()
+    assert started.ticket_id == second.id
+    assert [a.id for a in store.running_assignments()] == [started.id]
+    assert store.get_ticket(first.id).status is TicketStatus.ENDED
+    failed = store.ticket_reports(first.id)[-1]
+    assert failed.state is ReportState.FAILED
+    assert f"cannot read the approved plan {plan}" in failed.summary
+    wait_for(tmp_path / "workers" / second.id / started.id / "ran-worker")
 
 
 def test_a_build_does_not_start_when_the_approved_plan_cannot_be_read(tmp_path: Path) -> None:

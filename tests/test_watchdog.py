@@ -281,6 +281,26 @@ def test_a_worker_still_starting_is_left_alone(router: Router, backend: FakeBack
     assert check_once(router, policy=WatchdogPolicy(orphan_after_seconds=-1))[0].action is RepairAction.RESTART
 
 
+def test_a_restart_that_cannot_start_ends_its_ticket_and_the_pass_goes_on(router: Router, backend: FakeBackend) -> None:
+    router.ingest(REQUEST)
+    router.ingest(Trigger("t2", "chat", "th2", "alice", "fix the signup bug", "chat:th2", True, False))
+    first, second = router.store.running_assignments()
+    backend.alive = False
+    backend.fail_next_start = True
+    results = check_once(router)
+    assert [(result.assignment_id, result.action) for result in results] == [
+        (first.id, RepairAction.RESTART),
+        (second.id, RepairAction.RESTART),
+    ]
+    assert [assignment.ticket_id for assignment in router.store.running_assignments()] == [second.ticket_id]
+    [failed] = router.store.ticket_reports(first.ticket_id)
+    assert (failed.state, failed.summary) == (ReportState.FAILED, "the worker did not start: cannot start worker")
+    backend.alive = True
+    check_once(router)
+    assert router.store.get_ticket(first.ticket_id).status is TicketStatus.ENDED
+    assert [ticket_id for ticket_id, _, _ in backend.started].count(first.ticket_id) == 1
+
+
 def test_repair_budgets_start_over_after_a_person_resumes_the_ticket(router: Router, backend: FakeBackend) -> None:
     router.ingest(REQUEST)
     report(router, backend, "same", 3)

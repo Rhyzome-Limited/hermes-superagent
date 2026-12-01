@@ -382,18 +382,36 @@ class Router:
         rules = self.rules.sources.get(trigger.source)
         return rules is not None and trigger.actor in rules.allow
 
-    def start_worker(self, ticket: Ticket) -> Assignment | None:
+    def start_worker(self, ticket: Ticket, *, end_on_failure: bool = False) -> Assignment | None:
+        """With end_on_failure, a worker that cannot start ends its ticket as a failure instead of raising."""
         created = self.store.create_assignment(ticket.id, self.max_running)
         if created is None:
             return None
-        return self._launch(ticket, *created)
+        try:
+            return self._launch(ticket, *created)
+        except OSError as error:
+            if not end_on_failure:
+                raise
+            self._record_launch_failure(ticket, *created, error)
+            return None
 
     def start_queued(self) -> list[Assignment]:
-        """Start queued tickets, oldest first, while fewer than max_running workers run."""
+        """Start queued tickets, oldest first, while fewer than max_running workers run. A ticket whose worker
+        cannot start ends as a failure, and the next one starts."""
         started: list[Assignment] = []
         while (claimed := self.store.start_next_queued(self.max_running)) is not None:
-            started.append(self._launch(*claimed))
+            try:
+                started.append(self._launch(*claimed))
+            except OSError as error:
+                self._record_launch_failure(*claimed, error)
         return started
+
+    def _record_launch_failure(self, ticket: Ticket, assignment: Assignment, token: str, error: OSError) -> None:
+        """End the assignment and the ticket with a failed report that names the cause."""
+        cause = f"the worker did not start: {error}"
+        fields = ReportFields(outcome="The worker did not start.", details=cause)
+        self.store.add_report(assignment.id, token, ReportState.FAILED, cause, fields=fields)
+        logger.warning("ticket %s ended, %s", ticket.id, cause)
 
     def _launch(self, ticket: Ticket, assignment: Assignment, token: str) -> Assignment:
         ticket = self.store.get_ticket(ticket.id)  # the stored stage, never a stale copy, picks the worker
