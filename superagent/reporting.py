@@ -176,7 +176,7 @@ def _check_verdict(
         raise ValueError(f"cannot read the verdict file {path}: {error.strerror}, report refused") from error
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deep
         data = None
     if not isinstance(data, dict):
         raise ValueError(f"the verdict file {path} must hold one JSON object, report refused")

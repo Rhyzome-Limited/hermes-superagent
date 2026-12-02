@@ -90,18 +90,11 @@ SCHEMA_VERSION_BEFORE_PLAN = 12
 MANDATE = Mandate("v1", "a task", Strength.EXPLICIT, "alice", "chat", "t1")
 
 
-def test_the_stage_column_is_the_last_migration() -> None:
-    assert len(_MIGRATIONS) == SCHEMA_VERSION_BEFORE_PLAN + 6
+def test_the_plan_columns_follow_the_schema_before_the_plan() -> None:
     assert _MIGRATIONS[SCHEMA_VERSION_BEFORE_PLAN : SCHEMA_VERSION_BEFORE_PLAN + 3] == (
         "ALTER TABLE tickets ADD COLUMN plan_path TEXT",
         "ALTER TABLE tickets ADD COLUMN plan_sha256 TEXT",
         "ALTER TABLE tickets ADD COLUMN stage TEXT NOT NULL DEFAULT 'build'",
-    )
-    # The verdict columns of the loop staged come after them.
-    assert _MIGRATIONS[-3:] == (
-        "ALTER TABLE tickets ADD COLUMN verdict_path TEXT",
-        "ALTER TABLE tickets ADD COLUMN verdict_sha256 TEXT",
-        "ALTER TABLE tickets ADD COLUMN verdict_commit TEXT",
     )
 
 

@@ -25,15 +25,18 @@ from superagent.domain import (
     Strength,
     Ticket,
     TicketStatus,
+    Trigger,
     Verdict,
 )
+from superagent.gate import parse_rules
 from superagent.reporting import identity_from_workdir, submit_report
-from superagent.router import route_loop
+from superagent.router import Router, route_loop
 from superagent.runtime import Runtime, open_runtime
 from superagent.store import _MIGRATIONS, _SCHEMA, Store
 from superagent.watchdog import Judgement, apply_repair
 from superagent.worker import IDENTITY_FILENAME, SubprocessBackend, render_brief
 
+from .conftest import RULES, FakeBackend
 from .test_plan_stage import (
     PLAN_WORKER,
     ROOT,
@@ -48,7 +51,7 @@ from .test_plan_stage import (
 
 COMMIT = "0123456789abcdef" * 2 + "01234567"
 OTHER_COMMIT = "f" * 40
-PULL = "https://github.com/example-org/example-repo/pull/7"
+PULL = "https://forge.example/example-org/example-repo/pull/7"
 OUTCOME = "The pull request is ready."
 STAGED_TOML = '[staged]\nargv = ["builder", "{brief}"]\n'
 
@@ -65,9 +68,9 @@ PRINTS_COMMIT = head_argv(f"print('  {COMMIT}\\n' if link == {PULL!r} else 'wron
 
 
 def test_a_staged_table_parses() -> None:
-    config = parse_config(STAGED_TOML + 'head_argv = ["gh", "pr", "view", "{link}"]\n')
+    config = parse_config(STAGED_TOML + 'head_argv = ["forge", "head", "{link}"]\n')
     assert config.staged_argv == ("builder", "{brief}")
-    assert config.staged_head_argv == ("gh", "pr", "view", "{link}")
+    assert config.staged_head_argv == ("forge", "head", "{link}")
     assert (parse_config("").staged_argv, parse_config("").staged_head_argv) == ((), ())
 
 
@@ -77,7 +80,7 @@ def test_a_bad_staged_table_is_refused() -> None:
     for bad in ('argv = ["builder"]', "argv = []", 'argv = "builder {brief}"'):
         with pytest.raises(ConfigError, match=r"\[staged\] argv"):
             parse_config(f"[staged]\n{bad}\n")
-    for bad in ('head_argv = ["gh"]', 'head_argv = "gh {link}"', "head_argv = []"):
+    for bad in ('head_argv = ["forge"]', 'head_argv = "forge {link}"', "head_argv = []"):
         with pytest.raises(ConfigError, match=r"\[staged\] head_argv"):
             parse_config(STAGED_TOML + f"{bad}\n")
 
@@ -190,10 +193,10 @@ def test_a_queued_staged_ticket_starts_the_staged_argv(tmp_path: Path, monkeypat
 # Ingest.
 
 
-def ingest(home: Path, *extra: str) -> int:
+def ingest(home: Path, *extra: str, text: str = "please tidy the readme") -> int:
     return cli.main(
         ["--home", str(home), "ingest", "--source", "chat", "--thread", "chat:dm", "--actor", "alice"]
-        + ["--text", "please tidy the readme", "--addressed", *extra]
+        + ["--text", text, "--addressed", *extra]
     )
 
 
@@ -212,15 +215,49 @@ def test_ingest_without_loop_is_unchanged(tmp_path: Path, capsys: pytest.Capture
     assert runtime.store.get_ticket(ticket_id).loop == "claude-assisted-loop"
 
 
+@pytest.mark.parametrize("goal", ["please fix CMPY-12", "please tidy the readme of kastle-mobile"])
+def test_ingest_with_loop_staged_wins_over_the_forced_loop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], goal: str
+) -> None:
+    runtime = staged_home(tmp_path)
+    assert ingest(runtime.home, "--loop", "staged", text=goal) == 0
+    [ticket_id] = json.loads(capsys.readouterr().out)["tickets"]
+    assert runtime.store.get_ticket(ticket_id).loop == "staged"
+
+
+@pytest.mark.parametrize("goal", ["please fix CMPY-12", "please tidy the readme of kastle-mobile"])
+def test_ingest_without_loop_keeps_the_forced_loop(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], goal: str
+) -> None:
+    runtime = staged_home(tmp_path)
+    assert ingest(runtime.home, text=goal) == 0
+    [ticket_id] = json.loads(capsys.readouterr().out)["tickets"]
+    assert runtime.store.get_ticket(ticket_id).loop == "kastle-build-loop"
+
+
+def table_counts(store: Store) -> list[int]:
+    with sqlite3.connect(store.path) as connection:
+        counts = [connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("triggers", "tickets")]
+    connection.close()
+    return counts
+
+
+def test_the_router_refuses_an_unknown_loop_before_any_write(store: Store) -> None:
+    backend = FakeBackend()
+    router = Router(store, parse_rules(RULES), backend)
+    trigger = Trigger("t1", "chat", "", "alice", "please tidy the readme", "chat:dm", True)
+    with pytest.raises(ValueError, match="no-such-loop"):
+        router.ingest(trigger, loop="no-such-loop")
+    assert table_counts(store) == [0, 0]
+    assert backend.started == []
+
+
 def test_ingest_with_an_unknown_loop_writes_nothing(tmp_path: Path) -> None:
     runtime = staged_home(tmp_path)
     with pytest.raises(SystemExit) as exit_info:
         ingest(runtime.home, "--loop", "no-such-loop")
     assert exit_info.value.code == 2
-    with sqlite3.connect(runtime.store.path) as connection:
-        counts = [connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("triggers", "tickets")]
-    connection.close()
-    assert counts == [0, 0]
+    assert table_counts(runtime.store) == [0, 0]
 
 
 # Report.
@@ -274,11 +311,21 @@ def refused(
     *extra: str,
     links: tuple[str, ...] = (PULL,),
 ) -> str:
+    before = db_dump(runtime)
     assert ready(monkeypatch, workdir, *extra, links=links) == 1
     error = json.loads(capsys.readouterr().err)["error"]
     assert error.endswith("report refused")
     assert_nothing_changed(runtime, ticket_id, workdir)
+    assert db_dump(runtime) == before  # no row anywhere changed: the refusal comes before every write
     return str(error)
+
+
+def db_dump(runtime: Runtime) -> list[str]:
+    connection = sqlite3.connect(runtime.store.path)
+    try:
+        return list(connection.iterdump())
+    finally:
+        connection.close()
 
 
 def test_a_ready_report_with_no_verdict_is_refused_and_changes_nothing(
@@ -287,7 +334,7 @@ def test_a_ready_report_with_no_verdict_is_refused_and_changes_nothing(
     runtime = staged_home(tmp_path)
     ticket_id, workdir = staged_ticket(runtime)
     assert "--verdict" in refused(runtime, ticket_id, workdir, monkeypatch, capsys)
-    # The superagent_report tool of a Hermes worker shares submit_report, so it is refused the same way.
+    # The superagent_report tool shares submit_report, so it is refused the same way.
     with pytest.raises(ValueError, match="--verdict"):
         submit_report(identity_from_workdir(workdir), ReportState.READY, "", fields=ReportFields(outcome=OUTCOME))
     assert_nothing_changed(runtime, ticket_id, workdir)
@@ -300,7 +347,13 @@ def test_an_unusable_verdict_file_is_refused(
     ticket_id, workdir = staged_ticket(runtime)
     (workdir / "list.json").write_text("[1, 2]", encoding="utf-8")
     (workdir / "broken.json").write_text("{", encoding="utf-8")
-    for name, rule in (("missing.json", "cannot read"), ("list.json", "JSON object"), ("broken.json", "JSON object")):
+    (workdir / "deep.json").write_text('{"a": ' + "[" * 100_000 + "]" * 100_000 + "}", encoding="utf-8")
+    for name, rule in (
+        ("missing.json", "cannot read"),
+        ("list.json", "JSON object"),
+        ("broken.json", "JSON object"),
+        ("deep.json", "JSON object"),
+    ):
         assert rule in refused(runtime, ticket_id, workdir, monkeypatch, capsys, "--verdict", name)
 
 
@@ -312,6 +365,9 @@ def test_an_unusable_verdict_file_is_refused(
         ({"commit": COMMIT.upper()}, "40 lowercase hex"),
         ({"verdict": "rework"}, "approve"),
         ({"gate": {"exit": 1, "commit": COMMIT}}, "exit 0"),
+        ({"gate": {"exit": False, "commit": COMMIT}}, "exit 0"),
+        ({"gate": {"exit": True, "commit": COMMIT}}, "exit 0"),
+        ({"gate": {"exit": "0", "commit": COMMIT}}, "exit 0"),
         ({"gate": {"exit": 0, "commit": OTHER_COMMIT}}, "gate commit"),
         ({"gate": "passed"}, "exit 0"),
         ({"findings": [{"severity": "blocking", "text": "no tests"}]}, "blocking"),
@@ -346,6 +402,53 @@ def test_a_wrong_plan_sha256_is_refused_and_the_right_one_accepted(
         assert "plan_sha256" in refused(runtime, ticket_id, workdir, monkeypatch, capsys, "--verdict", str(path))
     path = verdict_file(workdir, ticket_id, plan_sha256="ab" * 32)
     assert ready(monkeypatch, workdir, "--verdict", str(path)) == 0
+
+
+def test_a_gate_exit_of_zero_as_a_float_is_accepted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = staged_home(tmp_path)
+    ticket_id, workdir = staged_ticket(runtime)
+    path = verdict_file(workdir, ticket_id, gate={"exit": 0.0, "commit": COMMIT})
+    assert ready(monkeypatch, workdir, "--verdict", str(path)) == 0
+    assert runtime.store.get_ticket(ticket_id).verdict_commit == COMMIT
+
+
+def test_the_verdict_refusal_comes_before_the_style_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = staged_home(tmp_path)
+    ticket_id, workdir = staged_ticket(runtime)
+    long_outcome = " ".join(["word"] * 40)  # over the outcome limit, so the style check alone would refuse it
+    before = db_dump(runtime)
+    assert report(monkeypatch, workdir, "--state", "ready", "--outcome", long_outcome, "--links", PULL) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--verdict" in error and "Leo would read it" not in error
+    assert style_refusals(runtime) == [0]
+    assert_nothing_changed(runtime, ticket_id, workdir)
+    assert db_dump(runtime) == before
+
+
+def test_verdict_on_a_staged_ticket_in_stage_plan_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    plan = f'[plan]\nargv = {json.dumps(marker_argv("ran-plan"))}\nloops = ["staged"]\n\n'
+    staged = f"[staged]\nargv = {json.dumps(marker_argv('ran-staged'))}\n"
+    runtime = open_runtime(write_home(tmp_path, plan + staged, json.dumps(marker_argv("ran-worker"))))
+    ticket_id = request(runtime.router, 1, "staged")
+    workdir = current_workdir(runtime, ticket_id)
+    wait_for(workdir / "ran-plan")
+    (workdir / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    path = verdict_file(workdir, ticket_id)
+    before = db_dump(runtime)
+    args = ["--state", "ready", "--outcome", OUTCOME, "--plan", "plan.md", "--verdict", str(path)]
+    assert report(monkeypatch, workdir, *args) == 1
+    assert "--verdict goes only with" in capsys.readouterr().err
+    ticket = runtime.store.get_ticket(ticket_id)
+    assert (ticket.stage, ticket.plan_path, ticket.verdict_commit) == ("plan", "", "")
+    assert db_dump(runtime) == before
+
+
+def test_the_head_timeout_is_30_seconds() -> None:
+    assert reporting.HEAD_TIMEOUT_SECONDS == 30
 
 
 def test_a_ready_report_with_no_link_is_refused(
@@ -400,11 +503,6 @@ def test_a_good_verdict_is_accepted_ends_the_ticket_and_is_stored(
 
 
 def test_status_shows_the_verdict_commit_of_a_live_ticket(store: Store) -> None:
-    from superagent.gate import parse_rules
-    from superagent.router import Router
-
-    from .conftest import RULES, FakeBackend
-
     router = Router(store, parse_rules(RULES), FakeBackend())
     ticket, _ = store.create_ticket("a task", MANDATE, "chat:1", "", "staged")
     assert "verdict_commit" not in router.status()[0]
