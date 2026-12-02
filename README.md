@@ -358,7 +358,7 @@ The rendered prompt becomes the goal, the comment's author is checked against `a
 
 ### The verdict rule of loop `staged`
 
-On loop `staged`, "ready" is not the worker's own claim. A ticket gets there with `superagent ingest --loop staged`, or with `[plan] loops = ["staged"]` for a plan stage first. In stage `build`, its ready report is refused before the style check and before any write unless:
+On loop `staged`, a ready report is refused without an approving verdict file for the ticket, and when `[staged] head_argv` is set, the verdict commit must be the one it prints. The review and gate results inside the verdict stay the reporting side's own claim, since the worker writes every field of the file. A ticket runs loop `staged` when `superagent ingest --loop staged` (or the router's `superagent_dispatch`) asks for it, except that Kastle and CMPY work still runs `kastle-build-loop`. Planning is optional: with `[plan] argv` set and `[plan] loops = ["staged"]`, a staged ticket starts in stage `plan` before its build. In stage `build`, its ready report is refused before the style check and before any write unless:
 
 - `--verdict <file>` names a readable file that holds one JSON object: `ticket` is this ticket's id, `commit` is 40 lowercase hex characters, `verdict` is `"approve"`, `plan_sha256` matches the ticket's approved plan when it has one, `gate` is an object with `exit` 0 and the same `commit`, and no item of the list `findings` has `severity` `"blocking"`;
 - the report has at least one link, and the first link is the pull request;

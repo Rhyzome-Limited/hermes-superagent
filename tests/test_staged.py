@@ -343,6 +343,35 @@ def test_a_ready_report_with_no_verdict_is_refused_and_changes_nothing(
     assert_nothing_changed(runtime, ticket_id, workdir)
 
 
+def test_an_identity_naming_another_ticket_is_refused_and_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = staged_home(tmp_path)
+    ticket_id, workdir = staged_ticket(runtime)
+    other_id = request(runtime.router, 2)  # a ticket on another loop, so no verdict rule
+    assert runtime.store.get_ticket(other_id).loop != Loop.STAGED
+    data = json.loads((workdir / IDENTITY_FILENAME).read_text(encoding="utf-8"))
+    forged = runtime.home / "workers" / other_id / workdir.name
+    forged.mkdir(parents=True)
+    (forged / IDENTITY_FILENAME).write_text(json.dumps({**data, "ticket": other_id}), encoding="utf-8")
+    before = db_dump(runtime)
+    assert ready(monkeypatch, forged) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert error == f"the identity names ticket {other_id}, but the assignment is of {ticket_id}, report refused"
+    assert_nothing_changed(runtime, ticket_id, workdir)
+    assert db_dump(runtime) == before
+
+
+def test_an_identity_naming_its_own_ticket_reports_normally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = staged_home(tmp_path)
+    ticket_id, workdir = staged_ticket(runtime)
+    assert report(monkeypatch, workdir, "--state", "progress", "--outcome", "The build is halfway.") == 0
+    assert json.loads(capsys.readouterr().out)["reported"] == "progress"
+    assert [r.state for r in runtime.store.ticket_reports(ticket_id)] == [ReportState.PROGRESS]
+
+
 def test_an_unusable_verdict_file_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -636,6 +665,9 @@ def test_a_scripted_plan_then_a_staged_build_ends_ready_with_a_verdict(tmp_path:
         ReportState.READY,
     ]
     [build_dir] = [d for d in (home / "workers" / ticket_id).iterdir() if (d / "verdict.json").is_file()]
-    assert (build_dir / "exit-code").read_text(encoding="utf-8") == "0"
+    exit_code = build_dir / "exit-code"
+    # The worker ends the ticket inside its report and writes exit-code after, so wait for the whole file.
+    wait_until(lambda: exit_code.is_file() and exit_code.read_text(encoding="utf-8") != "")
+    assert exit_code.read_text(encoding="utf-8") == "0"
     assert not (build_dir / "ran-worker").exists()
     assert ticket.verdict_path == str((build_dir / "verdict.json").resolve())

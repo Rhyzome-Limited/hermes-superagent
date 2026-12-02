@@ -75,8 +75,13 @@ def submit_report(
     if summary and not fields.details:
         fields = replace(fields, details=summary)  # summary is the old name of details (tuning plan A.1)
     store = Store(identity.db_path)
-    # Every refusal of the plan comes before the style check and before any write, so it changes nothing.
-    ticket = store.get_ticket(identity.ticket_id)
+    # Every refusal comes before the style check and before any write, so it changes nothing.
+    ticket_id = store.assignment_ticket(identity.assignment_id, identity.token)
+    if ticket_id != identity.ticket_id:
+        raise ValueError(
+            f"the identity names ticket {identity.ticket_id}, but the assignment is of {ticket_id}, report refused"
+        )
+    ticket = store.get_ticket(ticket_id)
     approving = state is ReportState.READY and ticket.stage == Stage.PLAN
     if plan is not None and not approving:
         raise ValueError("--plan goes only with a ready report from a plan assignment, report refused")

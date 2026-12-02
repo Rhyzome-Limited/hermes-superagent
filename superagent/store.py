@@ -548,6 +548,12 @@ class Store:
             ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         return _ticket_from_row(ticket)
 
+    def assignment_ticket(self, assignment_id: str, token: str) -> str:
+        """The ticket of a running assignment, checked against its token: the assignment row, not the worker's
+        identity file, says which ticket a report is for."""
+        with self._connect() as connection:
+            return str(_running_assignment(connection, assignment_id, token)["ticket_id"])
+
     def refuse_style(self, assignment_id: str, token: str, limit: int) -> int | None:
         """Count one report refused for its wording and return the count. None once `limit` were refused: that
         report goes through."""
