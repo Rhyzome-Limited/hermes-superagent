@@ -379,7 +379,8 @@ def test_an_unusable_verdict_file_is_refused(
     ticket_id, workdir = staged_ticket(runtime)
     (workdir / "list.json").write_text("[1, 2]", encoding="utf-8")
     (workdir / "broken.json").write_text("{", encoding="utf-8")
-    (workdir / "deep.json").write_text('{"a": ' + "[" * 100_000 + "]" * 100_000 + "}", encoding="utf-8")
+    # A bare nested list: refused as "JSON object" whether json.loads recurses out or parses it.
+    (workdir / "deep.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
     for name, rule in (
         ("missing.json", "cannot read"),
         ("list.json", "JSON object"),
