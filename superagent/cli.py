@@ -43,7 +43,10 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     ingest.add_argument("--addressed", action="store_true")
     ingest.add_argument("--bot", action="store_true")
     ingest.add_argument(
-        "--loop", default="", choices=[loop.value for loop in Loop], help="the loop of the ticket this event opens"
+        "--loop",
+        default="",
+        choices=[loop.value for loop in Loop],
+        help="the loop of the ticket this event opens; Kastle repos and CMPY tickets still get kastle-build-loop",
     )
     digest = commands.add_parser(
         "digest", help="summarise recent work, waiting questions and what record-mode rules would do"

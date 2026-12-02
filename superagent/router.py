@@ -166,8 +166,10 @@ class Router:
         self.plan_loops = plan_loops
 
     def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True, loop: str = "") -> Disposition:
-        """With loop, the ticket this trigger opens runs on it, over whatever route_loop picks."""
-        forced = Loop(loop) if loop else None  # an unknown loop raises here, before any write
+        """With loop, that is the requested loop of the ticket this trigger opens; route_loop still forces
+        kastle-build-loop for the Kastle repos and the CMPY tickets."""
+        if loop:
+            Loop(loop)  # an unknown loop raises here, before any write
         decision = gate(trigger, self.rules)
         if not self.store.record_trigger(trigger, decision.admission, decision.reason, self.rules.version):
             return Disposition(Outcome.DUPLICATE, "trigger already recorded")
@@ -186,7 +188,7 @@ class Router:
             return Disposition(Outcome.ADMITTED, decision.reason)
         self.store.mark_assessed(trigger.id, "dispatched")
         ticket = self._open_ticket(
-            trigger, trigger.text, Strength.EXPLICIT, forced or route_loop(DEFAULT_LOOP, trigger.text)
+            trigger, trigger.text, Strength.EXPLICIT, route_loop(loop or DEFAULT_LOOP, trigger.text)
         )
         return Disposition(Outcome.DISPATCHED, decision.reason, (ticket.id,))
 

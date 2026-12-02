@@ -215,14 +215,17 @@ def test_ingest_without_loop_is_unchanged(tmp_path: Path, capsys: pytest.Capture
     assert runtime.store.get_ticket(ticket_id).loop == "claude-assisted-loop"
 
 
-@pytest.mark.parametrize("goal", ["please fix CMPY-12", "please tidy the readme of kastle-mobile"])
-def test_ingest_with_loop_staged_wins_over_the_forced_loop(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], goal: str
-) -> None:
-    runtime = staged_home(tmp_path)
-    assert ingest(runtime.home, "--loop", "staged", text=goal) == 0
-    [ticket_id] = json.loads(capsys.readouterr().out)["tickets"]
-    assert runtime.store.get_ticket(ticket_id).loop == "staged"
+def test_ingest_with_loop_staged_still_runs_the_forced_loop(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    loops = []
+    for index, goal in enumerate(
+        ("please fix CMPY-12", "please tidy the readme of kastle-mobile", "please tidy the readme")
+    ):
+        (home := tmp_path / str(index)).mkdir()  # its own home: a second ingest on one thread is a follow-up
+        runtime = staged_home(home)
+        assert ingest(runtime.home, "--loop", "staged", text=goal) == 0
+        [ticket_id] = json.loads(capsys.readouterr().out)["tickets"]
+        loops.append(runtime.store.get_ticket(ticket_id).loop)
+    assert loops == ["kastle-build-loop", "kastle-build-loop", "staged"]
 
 
 @pytest.mark.parametrize("goal", ["please fix CMPY-12", "please tidy the readme of kastle-mobile"])
