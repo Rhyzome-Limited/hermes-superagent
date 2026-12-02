@@ -421,10 +421,27 @@ def test_the_verdict_refusal_comes_before_the_style_check(
     before = db_dump(runtime)
     assert report(monkeypatch, workdir, "--state", "ready", "--outcome", long_outcome, "--links", PULL) == 1
     error = json.loads(capsys.readouterr().err)["error"]
-    assert "--verdict" in error and "Leo would read it" not in error
+    assert "--verdict" in error
     assert style_refusals(runtime) == [0]
     assert_nothing_changed(runtime, ticket_id, workdir)
     assert db_dump(runtime) == before
+
+
+def test_the_style_check_refuses_the_same_outcome_once_the_verdict_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = staged_home(tmp_path, PRINTS_COMMIT)
+    ticket_id, workdir = staged_ticket(runtime)
+    long_outcome = " ".join(["word"] * 40)
+    path = verdict_file(workdir, ticket_id)
+    args = ["--state", "ready", "--outcome", long_outcome, "--links", PULL, "--verdict", str(path)]
+    assert report(monkeypatch, workdir, *args) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--verdict" not in error and "words; the limit is" in error  # past the verdict, stopped by style
+    assert style_refusals(runtime) == [1]
+    ticket = runtime.store.get_ticket(ticket_id)
+    assert (ticket.status, ticket.verdict_commit) == (TicketStatus.OPEN, "")
+    assert runtime.store.ticket_reports(ticket_id) == []
 
 
 def test_verdict_on_a_staged_ticket_in_stage_plan_is_refused(
