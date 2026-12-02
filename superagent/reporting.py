@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import DB_FILENAME, WORKDIRS_DIRNAME, load_config
 from .domain import HUMAN_FACING_REPORT_STATES, Check, Loop, ReportFields, ReportState, Stage, Ticket
-from .store import MAX_REPORT_CHARS, Store
+from .store import MAX_REPORT_CHARS, StaleAssignmentError, Store
 from .style import Problem, check_field
 from .worker import IDENTITY_FILENAME, worker_env
 
@@ -76,7 +76,14 @@ def submit_report(
         fields = replace(fields, details=summary)  # summary is the old name of details (tuning plan A.1)
     store = Store(identity.db_path)
     # Every refusal comes before the style check and before any write, so it changes nothing.
-    ticket_id = store.assignment_ticket(identity.assignment_id, identity.token)
+    try:
+        ticket_id = store.assignment_ticket(identity.assignment_id, identity.token)
+    except StaleAssignmentError:
+        # An ended assignment cannot write anything: Store.add_report runs the same _running_assignment check
+        # inside its transaction, so this report still ends as StaleAssignmentError. Choosing the rules from the
+        # identity keeps the plan and verdict refusals in the wording their callers read (sa-plan's refusal_of).
+        # Only this path falls back: a live assignment of another ticket is refused just below.
+        ticket_id = identity.ticket_id
     if ticket_id != identity.ticket_id:
         raise ValueError(
             f"the identity names ticket {identity.ticket_id}, but the assignment is of {ticket_id}, report refused"
