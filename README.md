@@ -326,6 +326,8 @@ The rendered prompt becomes the goal, the comment's author is checked against `a
 | `[worker] max_running` | `4` | Most workers running at once, counted across every process sharing the database. A dispatch over the cap stores the ticket as `queued` and the tool answers `"status": "queued"`, and so does a parked ticket that a reply resumes while the cap is reached. Queued tickets start oldest first when a slot frees: when a worker this process started exits, on a cancel, and on every tick |
 | `[plan] argv` | none | Command for one plan worker, must reference `{brief}`, with the same placeholders as `[worker] argv`. When set, a new ticket on a loop in `[plan] loops` starts in stage `plan`: this command runs first, writes a plan and a mandate, changes no file of the repository and reports `ready` with `--plan <file>`. That stores the file's absolute path and sha256 on the ticket and starts the build worker, or queues it at `max_running`, with no Done message. Without it every ticket starts the build worker as before |
 | `[plan] loops` | `["claude-assisted-loop"]` | Loops whose new tickets start in stage `plan`. The status reply shows such a ticket as planning |
+| `[staged] argv` | none | Command for the build worker of a ticket on loop `staged`, usually a script, must reference `{brief}`. It starts exactly as `[worker] argv` does for the other loops: same worker directory, identity file, brief, environment, log and placeholders. A staged ticket in stage `plan` still runs `[plan] argv`. With no `[staged] argv` a staged ticket ends as failed with "no [staged] argv is configured" |
+| `[staged] head_argv` | none | Command that prints the head commit of a pull request, must reference `{link}`, such as `["gh", "pr", "view", "{link}", "--json", "headRefOid", "--jq", ".headRefOid"]`. When set, a staged ready report is accepted only if it exits 0 within 30 seconds and prints the verdict's `commit` |
 | `[outbound] argv` | none | Delivery command using `{channel}` and `{text}`, replaced in one pass. Put `--` before `{text}`. Every text is passed through the chat neutraliser right here, whatever wrote it to the outbox, so `MEDIA:` tags, `[[` directives, image tags and mass mentions never reach the send command. Secrets become `[redacted]`, as does any run of 40 or more letters, digits, `-`, `_` or `+`, such as a full commit SHA. Links are removed: a GitHub pull request or issue URL becomes `owner/repo#N`, every other URL `[link removed]`, and a bare host keeps its name with each dot written `[.]` (`README[.]md`), so no chat app links it or fetches a preview. A host is read as Telegram reads one, with IDN letters, combining marks and joiners, and any character that IDNA folds into a dot (U+3002, U+FF0E, U+FE52, U+2024, the digit full stops) counts as a dot, so an ellipsis between two words also shows as `[.]`. The Markdown markers `*`, `~`, `\|` and `` ` `` count as part of a host, because Hermes's Telegram formatter turns them into formatting and Telegram reads `**evil**.com` as `evil.com`. Any `](` left over is written `] (`, so the formatter never builds a link. Without it nothing is sent, and messages are still marked sent. A failed send fails every tick until it gets through. Retries back off up to 30 minutes and never give up, and `superagent outbox` lists what's waiting or drops a message for good. Messages over 1900 characters go out in numbered parts |
 | `[digest] channel` | none | Where `superagent digest --send` and the daily digest blueprint deliver |
 | `[channels] alerts` | none | Where alerts go. An alert is sent when a tick error has lasted `alert_after_seconds`, and "Resolved" follows once it has stayed clear as long. A tick stopped at its deadline, or one stuck holding the lock, is alerted at once. Alerts raised with no channel set wait for one |
@@ -354,6 +356,27 @@ The rendered prompt becomes the goal, the comment's author is checked against `a
 | `[watchdog] orphan_after_seconds` | `30` | How long an open ticket can go without a worker before a repair |
 | `[watchdog] reap_grace_seconds` | `30` | How long a finished worker can linger before it's stopped |
 
+### The verdict rule of loop `staged`
+
+On loop `staged`, "ready" is not the worker's own claim. A ticket gets there with `superagent ingest --loop staged`, or with `[plan] loops = ["staged"]` for a plan stage first. In stage `build`, its ready report is refused before the style check and before any write unless:
+
+- `--verdict <file>` names a readable file that holds one JSON object: `ticket` is this ticket's id, `commit` is 40 lowercase hex characters, `verdict` is `"approve"`, `plan_sha256` matches the ticket's approved plan when it has one, `gate` is an object with `exit` 0 and the same `commit`, and no item of the list `findings` has `severity` `"blocking"`;
+- the report has at least one link, and the first link is the pull request;
+- when `[staged] head_argv` is set, it runs with `{link}` set to that first link, in the worker environment, and prints that `commit`.
+
+Each refusal names the rule that failed. The `superagent_report` tool shares this check and takes no verdict, so a staged ticket never reports ready from Hermes. Progress, blocked, failed and dropped reports need no verdict, and `--verdict` with any other state, loop or stage is refused. The ticket keeps the verdict's absolute path, its sha256 (which superagent computes itself) and its commit. `status` and `details` show the commit. A sample verdict:
+
+```json
+{
+  "ticket": "tk-1a2b3c4d",
+  "commit": "9f1c2e3d4b5a69788796a5b4c3d2e1f0a9b8c7d6",
+  "verdict": "approve",
+  "plan_sha256": "5e8f0c...the sha256 of the approved plan",
+  "gate": {"exit": 0, "commit": "9f1c2e3d4b5a69788796a5b4c3d2e1f0a9b8c7d6"},
+  "findings": [{"severity": "minor", "text": "The example-tool help text has a typo."}]
+}
+```
+
 ### Plugin settings and surface
 
 <details>
@@ -370,11 +393,11 @@ Settings go under `plugins.entries.hermes-superagent.settings` in each profile's
 
 | Tool or hook | Used for |
 | --- | --- |
-| `superagent_dispatch` | Router opens a ticket from an admitted trigger. `loop` is required and is one of `kastle-build-loop`, `claude-assisted-loop` or `build-loop`; `repo` is optional. Code overrides the router: a `repo` or goal naming `kastle-mobile` or `kastle` (also as `owner/kastle…`), or a goal holding a `CMPY-<digits>` id, always gets `kastle-build-loop`. Work that reaches a ticket without the router, such as an `act` rule or `superagent ingest`, gets `claude-assisted-loop` under the same override. The ticket stores `loop` and `repo` |
+| `superagent_dispatch` | Router opens a ticket from an admitted trigger. `loop` is required and is one of `kastle-build-loop`, `claude-assisted-loop`, `build-loop` or `staged`; `repo` is optional. Code overrides the router: a `repo` or goal naming `kastle-mobile` or `kastle` (also as `owner/kastle…`), or a goal holding a `CMPY-<digits>` id, always gets `kastle-build-loop`. Work that reaches a ticket without the router, such as an `act` rule or `superagent ingest`, gets `claude-assisted-loop` under the same override, or the loop that `superagent ingest --loop` names. The ticket stores `loop` and `repo` |
 | `superagent_forward` | Router passes a follow-up to a running or parked ticket, resuming it |
 | `superagent_cancel` | Router stops a ticket when the person who asked says so, and tells them |
 | `superagent_status` | Router lists live tickets with their loop and state. Each goal and each worker's question comes back framed as untrusted data |
-| `superagent_report` | Worker reports progress, blocked, ready, failed or dropped. Optional `scope_class` (`in-scope` or `leo-gated`) records a `kastle-build-loop` ticket's scope triage in `tickets.scope_class`; any other loop refuses it. Once `leo-gated`, a later `in-scope` refuses the report. `superagent report --scope-class` does the same from outside Hermes, and `--changes`, `--checks name=pass`, `name=fail` or `name=false`, `--links`, `--lessons` (each repeated for each item), `--next-for-leo`, `--topic` and `--approve` give the rest of the tool's fields, style checked the same way. `--plan <file>` goes only with `ready` from a plan worker |
+| `superagent_report` | Worker reports progress, blocked, ready, failed or dropped. Optional `scope_class` (`in-scope` or `leo-gated`) records a `kastle-build-loop` ticket's scope triage in `tickets.scope_class`; any other loop refuses it. Once `leo-gated`, a later `in-scope` refuses the report. `superagent report --scope-class` does the same from outside Hermes, and `--changes`, `--checks name=pass`, `name=fail` or `name=false`, `--links`, `--lessons` (each repeated for each item), `--next-for-leo`, `--topic` and `--approve` give the rest of the tool's fields, style checked the same way. `--plan <file>` goes only with `ready` from a plan worker, and `--verdict <file>` only with `ready` from a staged build worker (see the verdict rule) |
 | `superagent_tick` | Watchdog assesses candidates, checks workers and relays |
 | `superagent_digest` | Watchdog summarises recent work, waiting questions and what record-mode rules would have started |
 | `pre_gateway_dispatch` | Runs the gate before Hermes handles a message, fails closed |

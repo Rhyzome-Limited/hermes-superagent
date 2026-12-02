@@ -218,7 +218,7 @@ def test_ingest_with_an_unknown_loop_writes_nothing(tmp_path: Path) -> None:
         ingest(runtime.home, "--loop", "no-such-loop")
     assert exit_info.value.code == 2
     with sqlite3.connect(runtime.store.path) as connection:
-        counts = [connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in ("triggers", "tickets")]
+        counts = [connection.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("triggers", "tickets")]
     connection.close()
     assert counts == [0, 0]
 
@@ -500,7 +500,7 @@ def test_a_scripted_plan_then_a_staged_build_ends_ready_with_a_verdict(tmp_path:
     plan_script.write_text(PLAN_WORKER.format(root=str(ROOT)), encoding="utf-8")
     staged_script.write_text(STAGED_WORKER.format(root=str(ROOT), commit=COMMIT, pull=PULL), encoding="utf-8")
     tables = (
-        f"[plan]\nargv = {json.dumps([sys.executable, str(plan_script), '{brief}'])}\nloops = [\"staged\"]\n\n"
+        f'[plan]\nargv = {json.dumps([sys.executable, str(plan_script), "{brief}"])}\nloops = ["staged"]\n\n'
         f"[staged]\nargv = {json.dumps([sys.executable, str(staged_script), '{brief}'])}\n"
         f"head_argv = {json.dumps(PRINTS_COMMIT)}\n"
     )

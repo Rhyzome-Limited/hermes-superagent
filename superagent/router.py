@@ -165,7 +165,9 @@ class Router:
         # A new ticket on one of these loops starts in stage plan. Empty when [plan] argv is not set.
         self.plan_loops = plan_loops
 
-    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True) -> Disposition:
+    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True, loop: str = "") -> Disposition:
+        """With loop, the ticket this trigger opens runs on it; route_loop still forces its own loop where it must."""
+        routed = route_loop(loop or DEFAULT_LOOP, trigger.text)  # an unknown loop raises here, before any write
         decision = gate(trigger, self.rules)
         if not self.store.record_trigger(trigger, decision.admission, decision.reason, self.rules.version):
             return Disposition(Outcome.DUPLICATE, "trigger already recorded")
@@ -183,7 +185,7 @@ class Router:
         if not auto_dispatch:
             return Disposition(Outcome.ADMITTED, decision.reason)
         self.store.mark_assessed(trigger.id, "dispatched")
-        ticket = self._open_ticket(trigger, trigger.text, Strength.EXPLICIT, route_loop(DEFAULT_LOOP, trigger.text))
+        ticket = self._open_ticket(trigger, trigger.text, Strength.EXPLICIT, routed)
         return Disposition(Outcome.DISPATCHED, decision.reason, (ticket.id,))
 
     def dispatch(
@@ -340,6 +342,8 @@ class Router:
                     "minutes": int((time.time() - ticket.created_at) // 60),
                 }
             )
+            if ticket.verdict_commit:
+                lines[-1]["verdict_commit"] = ticket.verdict_commit
         return lines
 
     def command_reply(self, text: str) -> str | None:
@@ -376,7 +380,9 @@ class Router:
             ]
         else:
             lines.append("No report yet.")
-        return chat_safe(strip_links(redact("\n".join(line for line in lines if line))))
+        text = chat_safe(strip_links(redact("\n".join(line for line in lines if line))))
+        # The store holds only 40 lowercase hex characters here, which redact would hide as a secret.
+        return f"{text}\nVerdict commit: {ticket.verdict_commit}" if ticket.verdict_commit else text
 
     def is_allowed(self, trigger: Trigger) -> bool:
         rules = self.rules.sources.get(trigger.source)

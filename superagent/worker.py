@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from .domain import Assignment, Stage, Ticket
+from .domain import Assignment, Loop, Stage, Ticket
 
 logger = logging.getLogger(__name__)
 
@@ -326,6 +326,13 @@ def _check_approved_plan(ticket: Ticket) -> None:
         raise OSError(f"the approved plan {ticket.plan_path} changed after the approval, so the build does not start")
 
 
+def worker_env(extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment a worker runs in: a fixed few inherited names, then the backend's extra names."""
+    env = {name: os.environ[name] for name in _INHERITED_ENV if name in os.environ}
+    env.update(extra_env or {})
+    return env
+
+
 def is_same_process(pid: int, started_at: float) -> bool:
     process_start = _process_started_at(pid)
     return process_start is not None and abs(process_start - started_at) <= _PID_START_TOLERANCE_SECONDS
@@ -338,9 +345,11 @@ class SubprocessBackend:
         workdir_root: Path,
         extra_env: Mapping[str, str] | None = None,
         plan_argv: Sequence[str] = (),
+        staged_argv: Sequence[str] = (),
     ) -> None:
         self.argv = list(argv)
         self.plan_argv = list(plan_argv)
+        self.staged_argv = list(staged_argv)
         self.workdir_root = workdir_root
         self.extra_env = dict(extra_env or {})
         # Called once a worker this process started has exited, so a queued ticket can take its slot.
@@ -348,8 +357,12 @@ class SubprocessBackend:
 
     def start(self, ticket: Ticket, assignment: Assignment, token: str, context: str = "") -> int:
         planning = ticket.stage == Stage.PLAN
-        table = "[plan]" if planning else "[worker]"
-        command = self.plan_argv if planning else self.argv
+        if planning:
+            table, command = "[plan]", self.plan_argv
+        elif ticket.loop == Loop.STAGED:
+            table, command = "[staged]", self.staged_argv
+        else:
+            table, command = "[worker]", self.argv
         if not command:
             raise OSError(f"no {table} argv is configured, so no worker can start")
         if not ticket.loop and any("{loop}" in part for part in command):
@@ -362,8 +375,7 @@ class SubprocessBackend:
         brief.write_text((render_plan_brief if planning else render_brief)(ticket, context), encoding="utf-8")
         home = str(self.workdir_root.resolve().parent)
         write_identity(workdir, ticket.id, assignment.id, token, assignment.attempt, ticket.loop, home, ticket.stage)
-        env = {name: os.environ[name] for name in _INHERITED_ENV if name in os.environ}
-        env.update(self.extra_env)
+        env = worker_env(self.extra_env)
         values = {"brief": str(brief), "loop": ticket.loop, "ticket": ticket.id}
         argv = [_ARGV_PLACEHOLDER.sub(lambda match: values[match.group(1)], part) for part in command]
         with (workdir / "worker.log").open("ab") as log:

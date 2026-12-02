@@ -110,6 +110,9 @@ _MIGRATIONS = (
     "ALTER TABLE tickets ADD COLUMN plan_sha256 TEXT",
     # Every ticket from before the plan stage is in stage build.
     "ALTER TABLE tickets ADD COLUMN stage TEXT NOT NULL DEFAULT 'build'",
+    "ALTER TABLE tickets ADD COLUMN verdict_path TEXT",
+    "ALTER TABLE tickets ADD COLUMN verdict_sha256 TEXT",
+    "ALTER TABLE tickets ADD COLUMN verdict_commit TEXT",
 )
 SEND_RETRY_BASE_SECONDS = 60.0
 SEND_RETRY_CAP_SECONDS = 1800.0
@@ -466,7 +469,9 @@ class Store:
         *,
         fields: ReportFields | None = None,
         style_fail: bool = False,
+        verdict: tuple[str, str, str] | None = None,
     ) -> Report:
+        """With verdict, (path, sha256, commit) of the verdict a staged ready report carried, kept with the report."""
         now = time.time()
         with self._connect() as connection:
             row = _running_assignment(connection, assignment_id, token)
@@ -479,6 +484,11 @@ class Store:
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (assignment_id, row["ticket_id"], state.value, summary, question, now, _json(fields), int(style_fail)),
             )
+            if verdict is not None:
+                connection.execute(
+                    "UPDATE tickets SET verdict_path = ?, verdict_sha256 = ?, verdict_commit = ? WHERE id = ?",
+                    (*verdict, row["ticket_id"]),
+                )
             if state in FINAL_REPORT_STATES or state is ReportState.BLOCKED:
                 connection.execute(
                     "UPDATE assignments SET status = ?, ended_at = ? WHERE id = ?",
@@ -1064,6 +1074,9 @@ def _ticket_from_row(row: sqlite3.Row) -> Ticket:
         row["stage"],
         row["plan_path"] or "",
         row["plan_sha256"] or "",
+        row["verdict_path"] or "",
+        row["verdict_sha256"] or "",
+        row["verdict_commit"] or "",
     )
 
 

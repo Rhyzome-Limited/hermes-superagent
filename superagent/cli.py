@@ -16,7 +16,7 @@ from .agents import ATTENTION_STATES, HOOK_SCRIPT, SessionState, settings_block
 from .brief import BriefSettings, build_brief
 from .config import DB_FILENAME
 from .digest import build_digest, send_digest
-from .domain import ReportState, ScopeClass, Trigger
+from .domain import Loop, ReportState, ScopeClass, Trigger
 from .ledger import Item, ItemState, Ledger, LedgerError
 from .reporting import identity_from_workdir, report_fields, submit_report
 from .router import Assessor
@@ -42,6 +42,9 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     ingest.add_argument("--channel", default="")
     ingest.add_argument("--addressed", action="store_true")
     ingest.add_argument("--bot", action="store_true")
+    ingest.add_argument(
+        "--loop", default="", choices=[loop.value for loop in Loop], help="the loop of the ticket this event opens"
+    )
     digest = commands.add_parser(
         "digest", help="summarise recent work, waiting questions and what record-mode rules would do"
     )
@@ -95,6 +98,9 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     report.add_argument("--lessons", action="append", help="one lesson, repeat for each; never reaches chat")
     report.add_argument("--approve", action="store_true", help="blocked only: Leo answers by approving")
     report.add_argument("--plan", type=Path, default=None, help="plan assignment only: the plan file, with ready")
+    report.add_argument(
+        "--verdict", type=Path, default=None, help="staged build only: the approving verdict file, with ready"
+    )
 
 
 def run(
@@ -114,6 +120,7 @@ def run(
                 args.scope_class,
                 report_fields(_report_args(args)),
                 plan=args.plan,
+                verdict=args.verdict,
             )
         except ValueError as error:
             print(json.dumps({"error": str(error)}), file=sys.stderr)
@@ -206,7 +213,7 @@ def run(
             addressed=args.addressed,
             is_bot=args.bot,
         )
-        disposition = runtime.router.ingest(trigger)
+        disposition = runtime.router.ingest(trigger, loop=args.loop)
         print(
             json.dumps(
                 {
