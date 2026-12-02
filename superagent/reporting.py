@@ -3,16 +3,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .config import DB_FILENAME, WORKDIRS_DIRNAME
-from .domain import HUMAN_FACING_REPORT_STATES, Check, ReportFields, ReportState, Stage
+from .config import DB_FILENAME, WORKDIRS_DIRNAME, load_config
+from .domain import HUMAN_FACING_REPORT_STATES, Check, Loop, ReportFields, ReportState, Stage, Ticket
 from .store import MAX_REPORT_CHARS, Store
 from .style import Problem, check_field
-from .worker import IDENTITY_FILENAME
+from .worker import IDENTITY_FILENAME, worker_env
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,9 @@ QUESTION_WORDS = 25
 TOPIC_WORDS = 4
 CHECK_NAME_WORDS = 5
 MAX_LIST_ITEMS = 20
+# [staged] head_argv must print the head commit of the pull request within this many seconds.
+HEAD_TIMEOUT_SECONDS = 30
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -64,16 +69,28 @@ def submit_report(
     scope_class: str = "",
     fields: ReportFields | None = None,
     plan: Path | None = None,
+    verdict: Path | None = None,
 ) -> dict[str, object]:
     fields = fields or ReportFields()
     if summary and not fields.details:
         fields = replace(fields, details=summary)  # summary is the old name of details (tuning plan A.1)
     store = Store(identity.db_path)
-    # Every refusal of the plan comes before the style check and before any write, so it changes nothing.
-    approving = state is ReportState.READY and store.get_ticket(identity.ticket_id).stage == Stage.PLAN
+    # Every refusal comes before the style check and before any write, so it changes nothing.
+    ticket_id = store.assignment_ticket(identity.assignment_id, identity.token)
+    if ticket_id != identity.ticket_id:
+        raise ValueError(
+            f"the identity names ticket {identity.ticket_id}, but the assignment is of {ticket_id}, report refused"
+        )
+    ticket = store.get_ticket(ticket_id)
+    approving = state is ReportState.READY and ticket.stage == Stage.PLAN
     if plan is not None and not approving:
         raise ValueError("--plan goes only with a ready report from a plan assignment, report refused")
     plan_path, plan_sha256 = _read_plan(plan) if approving else ("", "")
+    # A staged ticket ends ready only with an approving verdict for the head commit of its pull request.
+    staged_ready = state is ReportState.READY and ticket.loop == Loop.STAGED and ticket.stage == Stage.BUILD
+    if verdict is not None and not staged_ready:
+        raise ValueError("--verdict goes only with a ready report from a staged build assignment, report refused")
+    checked = _check_verdict(identity, ticket, verdict, fields.links) if staged_ready else None
     problems = check_report(state, fields, question) if state in HUMAN_FACING_REPORT_STATES else []
     if problems:
         refusals = store.refuse_style(identity.assignment_id, identity.token, MAX_STYLE_REFUSALS)
@@ -124,6 +141,7 @@ def submit_report(
         scope_class,
         fields=fields,
         style_fail=bool(problems),
+        verdict=checked,
     )
     inputs = [
         {"from": label, "from_allowed_person": trusted, "content": text}
@@ -147,6 +165,74 @@ def _read_plan(plan: Path | None) -> tuple[str, str]:
     if not data.strip():
         raise ValueError(f"the plan file {path} is empty, report refused")
     return str(path), hashlib.sha256(data).hexdigest()
+
+
+def _check_verdict(
+    identity: WorkerIdentity, ticket: Ticket, verdict: Path | None, links: tuple[str, ...]
+) -> tuple[str, str, str]:
+    """The absolute path, sha256 and commit of an approving verdict, read here so the worker cannot misstate them.
+    Each refusal names its rule in one sentence."""
+    if verdict is None:
+        raise ValueError("a ready report from a staged build needs --verdict <file>, report refused")
+    path = verdict.resolve()
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read the verdict file {path}: {error.strerror}, report refused") from error
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):  # RecursionError: nested too deep
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"the verdict file {path} must hold one JSON object, report refused")
+    commit, gate, findings = data.get("commit"), data.get("gate"), data.get("findings")
+    if data.get("ticket") != ticket.id:
+        raise ValueError(f"the verdict names another ticket than {ticket.id}, report refused")
+    if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
+        raise ValueError("the verdict commit must be 40 lowercase hex characters, report refused")
+    if data.get("verdict") != "approve":
+        raise ValueError('the verdict must be "approve", report refused')
+    if ticket.plan_sha256 and data.get("plan_sha256") != ticket.plan_sha256:
+        raise ValueError("the verdict plan_sha256 differs from the approved plan of this ticket, report refused")
+    exit_code = gate.get("exit") if isinstance(gate, dict) else None
+    if isinstance(exit_code, bool) or exit_code != 0:
+        raise ValueError("the verdict gate must be an object with exit 0, report refused")
+    if gate.get("commit") != commit:  # type: ignore[union-attr]
+        raise ValueError("the verdict gate commit differs from the verdict commit, report refused")
+    if not isinstance(findings, list):
+        raise ValueError("the verdict findings must be a list, report refused")
+    if any(isinstance(item, dict) and item.get("severity") == "blocking" for item in findings):
+        raise ValueError("the verdict holds a blocking finding, report refused")
+    if not links:
+        raise ValueError("a ready report from a staged build needs a link to its pull request first, report refused")
+    head_argv = load_config(identity.db_path.parent).staged_head_argv
+    if head_argv:
+        _check_head(head_argv, links[0], commit)
+    return str(path), hashlib.sha256(raw).hexdigest(), commit
+
+
+def _check_head(head_argv: tuple[str, ...], link: str, commit: str) -> None:
+    """[staged] head_argv, run with {link} in the worker environment, must print the verdict commit."""
+    argv = [part.replace("{link}", link) for part in head_argv]
+    try:
+        done = subprocess.run(
+            argv,
+            env=worker_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=HEAD_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"[staged] head_argv ran past {HEAD_TIMEOUT_SECONDS} seconds, report refused") from error
+    except OSError as error:
+        raise ValueError(f"[staged] head_argv could not run: {error.strerror}, report refused") from error
+    if done.returncode != 0:
+        raise ValueError(f"[staged] head_argv exited {done.returncode}, report refused")
+    if done.stdout.strip() != commit:
+        printed = done.stdout.strip()[:80]
+        raise ValueError(f"[staged] head_argv printed {printed!r}, not the verdict commit, report refused")
 
 
 def check_report(state: ReportState, fields: ReportFields, question: str) -> list[str]:

@@ -62,7 +62,9 @@ class TickResult:
 def open_runtime(home: Path) -> Runtime:
     config = load_config(home)
     db_path = home / DB_FILENAME
-    backend = SubprocessBackend(config.worker_argv, home / WORKDIRS_DIRNAME, plan_argv=config.plan_argv)
+    backend = SubprocessBackend(
+        config.worker_argv, home / WORKDIRS_DIRNAME, plan_argv=config.plan_argv, staged_argv=config.staged_argv
+    )
     plan_loops = frozenset(config.plan_loops) if config.plan_argv else frozenset()
     router = Router(Store(db_path), config.rules, backend, config.max_running, plan_loops)
     backend.on_exit = router.start_queued

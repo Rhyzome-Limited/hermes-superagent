@@ -38,6 +38,8 @@ class Loop(StrEnum):
     KASTLE_BUILD = "kastle-build-loop"
     CLAUDE_ASSISTED = "claude-assisted-loop"
     BUILD = "build-loop"
+    # The build worker is a script, and a ready report needs an approving verdict for the pull request's head commit.
+    STAGED = "staged"
 
 
 # Work that reaches a ticket without the router choosing, such as an act-mode rule or `superagent ingest`.
@@ -115,6 +117,9 @@ class Ticket:
     stage: str = Stage.BUILD.value
     plan_path: str = ""
     plan_sha256: str = ""
+    verdict_path: str = ""
+    verdict_sha256: str = ""
+    verdict_commit: str = ""
 
 
 @dataclass(frozen=True)

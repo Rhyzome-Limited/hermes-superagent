@@ -175,7 +175,7 @@ def test_dispatch_tool_requires_a_loop_from_the_fixed_list(tmp_path: Path) -> No
     ctx = router_context(tmp_path)
     schema = ctx.tools["superagent_dispatch"]["schema"]["parameters"]
     assert "loop" in schema["required"]
-    assert schema["properties"]["loop"]["enum"] == ["kastle-build-loop", "claude-assisted-loop", "build-loop"]
+    assert schema["properties"]["loop"]["enum"] == ["kastle-build-loop", "claude-assisted-loop", "build-loop", "staged"]
     assert inbound(ctx, text="fix the send screen in kastle-mobile") is None
     offered(ctx, "fix the send screen in kastle-mobile")
     dispatch = ctx.tools["superagent_dispatch"]["handler"]
