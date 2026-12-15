@@ -43,7 +43,7 @@ class Loop(StrEnum):
 
 
 # Work that reaches a ticket without the router choosing, such as an act-mode rule or `superagent ingest`.
-DEFAULT_LOOP = Loop.CLAUDE_ASSISTED
+DEFAULT_LOOP = Loop.STAGED
 # Live workers at once, the cap the builder's claude-multi-loop kept (task 2.9).
 DEFAULT_MAX_RUNNING = 4
 

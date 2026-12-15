@@ -111,7 +111,7 @@ def start_task(runtime: Runtime, goal: str) -> str:
         channel="chat:e2e",
         addressed=True,
     )
-    return runtime.router.ingest(trigger).ticket_ids[0]
+    return runtime.router.ingest(trigger, loop="claude-assisted-loop").ticket_ids[0]
 
 
 def model_log(path: Path) -> list[dict[str, Any]]:
@@ -510,7 +510,7 @@ def scenario_plan_gate(runtime: Runtime, log: Path, sent: Path) -> None:
         channel="webhook:plangate",
         addressed=True,
     )
-    ticket = runtime.router.ingest(trigger).ticket_ids[0]
+    ticket = runtime.router.ingest(trigger, loop="claude-assisted-loop").ticket_ids[0]
     parked = wait_until(lambda: "blocked" in report_states(runtime, ticket), timeout=120.0)
     check("plan gate: the worker parks for approval", parked, report_states(runtime, ticket))
     hermes("-p", "watchdog", "superagent", "tick")
@@ -544,7 +544,7 @@ def scenario_cancel(runtime: Runtime, log: Path, work: Path, sent: Path) -> None
         channel="webhook:linger",
         addressed=True,
     )
-    ticket = runtime.router.ingest(trigger).ticket_ids[0]
+    ticket = runtime.router.ingest(trigger, loop="claude-assisted-loop").ticket_ids[0]
     wait_until(lambda: "progress" in report_states(runtime, ticket))
     assignment = next(a for a in runtime.store.running_assignments() if a.ticket_id == ticket)
     post_webhook("inbox", f"scenario=cancel id=cancel-request ticket={ticket}")

@@ -58,8 +58,8 @@ def test_a_plan_table_parses() -> None:
     assert config.plan_loops == ("claude-assisted-loop", "build-loop")
 
 
-def test_plan_loops_default_to_claude_assisted() -> None:
-    assert parse_config(PLAN_TOML).plan_loops == ("claude-assisted-loop",)
+def test_plan_loops_default_to_staged() -> None:
+    assert parse_config(PLAN_TOML).plan_loops == ("staged",)
 
 
 def test_no_plan_table_gives_no_plan_argv() -> None:
@@ -202,7 +202,7 @@ def write_home(tmp_path: Path, plan: str, worker_argv: str = '["worker", "{brief
 
 def test_the_runtime_turns_the_plan_stage_on_only_with_a_plan_argv(tmp_path: Path) -> None:
     runtime = open_runtime(write_home(tmp_path, PLAN_TOML))
-    assert runtime.router.plan_loops == PLAN_LOOPS
+    assert runtime.router.plan_loops == frozenset({"staged"})
     assert runtime.router.backend.plan_argv == ["planner", "{brief}"]  # type: ignore[attr-defined]
     runtime = open_runtime(write_home(tmp_path, '[plan]\nloops = ["build-loop"]\n'))
     assert runtime.router.plan_loops == frozenset()
@@ -288,7 +288,7 @@ OUTCOME = "The plan for the flag is written."
 
 def plan_home(tmp_path: Path, max_running: int = 4) -> Runtime:
     worker = json.dumps(marker_argv("ran-worker"))
-    plan = f"[plan]\nargv = {json.dumps(marker_argv('ran-plan'))}\n"
+    plan = f'[plan]\nargv = {json.dumps(marker_argv("ran-plan"))}\nloops = ["claude-assisted-loop"]\n'
     home = write_home(tmp_path, plan, f"{worker}\nmax_running = {max_running}")
     return open_runtime(home)
 
@@ -782,7 +782,10 @@ def test_a_scripted_plan_worker_then_a_scripted_build_worker(tmp_path: Path) -> 
         scripts[name] = tmp_path / name
         scripts[name].write_text(code.format(root=str(ROOT)), encoding="utf-8")
     worker = json.dumps([sys.executable, str(scripts["build.py"]), "{brief}"])
-    plan = f"[plan]\nargv = {json.dumps([sys.executable, str(scripts['plan.py']), '{brief}'])}\n"
+    plan = (
+        f"[plan]\nargv = {json.dumps([sys.executable, str(scripts['plan.py']), '{brief}'])}\n"
+        'loops = ["claude-assisted-loop"]\n'
+    )
     runtime = open_runtime(write_home(tmp_path, plan, worker))
     home = runtime.home
     ticket_id = request(runtime.router, 1)

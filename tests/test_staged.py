@@ -208,11 +208,12 @@ def test_ingest_with_loop_staged_opens_a_staged_ticket(tmp_path: Path, capsys: p
     wait_for(current_workdir(runtime, ticket_id) / "ran-staged")
 
 
-def test_ingest_without_loop_is_unchanged(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_ingest_without_loop_defaults_to_staged(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     runtime = staged_home(tmp_path)
     assert ingest(runtime.home) == 0
     [ticket_id] = json.loads(capsys.readouterr().out)["tickets"]
-    assert runtime.store.get_ticket(ticket_id).loop == "claude-assisted-loop"
+    assert runtime.store.get_ticket(ticket_id).loop == "staged"
+    wait_for(current_workdir(runtime, ticket_id) / "ran-staged")
 
 
 def test_ingest_with_loop_staged_still_runs_the_forced_loop(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -348,7 +349,7 @@ def test_an_identity_naming_another_ticket_is_refused_and_changes_nothing(
 ) -> None:
     runtime = staged_home(tmp_path)
     ticket_id, workdir = staged_ticket(runtime)
-    other_id = request(runtime.router, 2)  # a ticket on another loop, so no verdict rule
+    other_id = request(runtime.router, 2, "claude-assisted-loop")  # a ticket on another loop, so no verdict rule
     assert runtime.store.get_ticket(other_id).loop != Loop.STAGED
     data = json.loads((workdir / IDENTITY_FILENAME).read_text(encoding="utf-8"))
     forged = runtime.home / "workers" / other_id / workdir.name

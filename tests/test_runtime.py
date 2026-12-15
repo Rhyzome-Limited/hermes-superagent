@@ -29,6 +29,9 @@ text = "t"
 [worker]
 argv = ["{sys.executable}", "-c", "pass", "{{brief}}"]
 
+[staged]
+argv = ["{sys.executable}", "-c", "pass", "{{brief}}"]
+
 [outbound]
 argv = ["{sys.executable}", "-c", "raise SystemExit(1)", "{{channel}}", "{{text}}"]
 """
@@ -187,6 +190,9 @@ def test_a_config_without_workers_is_fine_until_a_worker_is_needed(tmp_path: Pat
     (tmp_path / "superagent.toml").write_text('[sources.chat]\npolicy = "explicit_only"\nallow = ["alice"]\n')
     runtime = open_runtime(tmp_path)
     assert runtime.config.worker_argv == ()
+    assert runtime.config.staged_argv == ()
     assert tick(runtime).errors == ()
-    with pytest.raises(OSError, match="no \\[worker\\] argv"):
+    with pytest.raises(OSError, match="no \\[staged\\] argv"):
         runtime.router.ingest(Trigger("w1", "chat", "th", "alice", "do it", "th", True))
+    with pytest.raises(OSError, match="no \\[worker\\] argv"):
+        runtime.router.ingest(Trigger("w2", "chat", "th2", "alice", "do it", "th2", True), loop="claude-assisted-loop")

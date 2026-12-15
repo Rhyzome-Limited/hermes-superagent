@@ -105,10 +105,14 @@ def test_a_bad_loop_leaves_the_trigger_usable(router: Router, backend: FakeBacke
     assert router.dispatch("t1", "Add a CLI flag", "build-loop").loop == "build-loop"
 
 
+def test_default_loop_is_staged() -> None:
+    assert DEFAULT_LOOP is Loop.STAGED
+
+
 def test_work_that_reaches_a_ticket_without_the_router_gets_the_default_loop(router: Router) -> None:
     plain = router.ingest(Trigger("t1", "chat", "", "alice", "tidy the docs", "chat:dm", True))
     kastle = router.ingest(Trigger("t2", "chat", "", "alice", "tidy the kastle-mobile docs", "chat:dm", True))
-    assert router.store.get_ticket(plain.ticket_ids[0]).loop == DEFAULT_LOOP.value
+    assert router.store.get_ticket(plain.ticket_ids[0]).loop == Loop.STAGED.value
     assert router.store.get_ticket(kastle.ticket_ids[0]).loop == KASTLE.value
 
 
