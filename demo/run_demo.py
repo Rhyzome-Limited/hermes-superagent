@@ -67,7 +67,7 @@ def scene_dispatch(runtime: Runtime, home: Path) -> None:
     scene("1. A person asks. The router dispatches, one worker executes, status comes back")
     request = Trigger("m1", "chat", "chat:general:t1", "alice", "fix the login redirect loop", CHANNEL, True)
     line("alice", request.text)
-    disposition = runtime.router.ingest(request)
+    disposition = runtime.router.ingest(request, loop="claude-assisted-loop")
     ticket_id = disposition.ticket_ids[0]
     line("gate", f"{disposition.outcome.value}: {disposition.reason}")
     line("router", f"opened {ticket_id}, started one isolated worker. The router itself ran nothing.")
@@ -102,7 +102,7 @@ def scene_recovery(runtime: Runtime, home: Path) -> None:
     scene("3. A worker gets stuck. The external watchdog nudges, restarts and fences it out")
     request = Trigger("m3", "chat", "chat:general:t3", "alice", "track down the flaky checkout test", CHANNEL, True)
     line("alice", request.text)
-    ticket_id = runtime.router.ingest(request).ticket_ids[0]
+    ticket_id = runtime.router.ingest(request, loop="claude-assisted-loop").ticket_ids[0]
     first_assignment = runtime.store.running_assignments()[0]
     wait_for(lambda: len(report_states(runtime, ticket_id)) >= 3, "repeated reports")
     line("worker", "progress: still looking at the logs (again and again)")
@@ -121,7 +121,7 @@ def scene_escalation(runtime: Runtime, home: Path) -> None:
     scene("4. Repairs run out. The watchdog escalates and the router asks a person")
     request = Trigger("m4", "chat", "chat:general:t4", "alice", "solve the impossible migration", CHANNEL, True)
     line("alice", request.text)
-    ticket_id = runtime.router.ingest(request).ticket_ids[0]
+    ticket_id = runtime.router.ingest(request, loop="claude-assisted-loop").ticket_ids[0]
     wait_for(lambda: len(report_states(runtime, ticket_id)) >= 3, "repeated reports")
     external_tick(home)
     time.sleep(0.5)
