@@ -22,6 +22,7 @@ from .domain import (
     Report,
     ReportFields,
     ReportState,
+    RowClaim,
     Stage,
     Strength,
     Ticket,
@@ -31,7 +32,7 @@ from .domain import (
 )
 from .framing import frame_trigger, frame_untrusted
 from .gate import RuleMode, Rules, SemanticRule, SourcePolicy, gate
-from .store import OutboxMessage, Store
+from .store import OutboxMessage, RowRefusedError, Store
 from .worker import WorkerBackend
 
 logger = logging.getLogger(__name__)
@@ -122,6 +123,8 @@ class Outcome(StrEnum):
     IGNORED = "ignored"
     DUPLICATE = "duplicate"
     ADMITTED = "admitted"
+    # The work row already has a live ticket, ran out of attempts, or failed on this same input. No ticket opened.
+    REFUSED = "refused"
 
 
 @dataclass(frozen=True)
@@ -165,9 +168,21 @@ class Router:
         # A new ticket on one of these loops starts in stage plan. Empty when [plan] argv is not set.
         self.plan_loops = plan_loops
 
-    def ingest(self, trigger: Trigger, *, auto_dispatch: bool = True, loop: str = "") -> Disposition:
+    def ingest(
+        self,
+        trigger: Trigger,
+        *,
+        auto_dispatch: bool = True,
+        loop: str = "",
+        row_id: str = "",
+        session_id: str = "",
+        base_ref: str = "",
+        input_sha256: str = "",
+        force_same_input: bool = False,
+    ) -> Disposition:
         """With loop, that is the requested loop of the ticket this trigger opens; route_loop still forces
-        kastle-build-loop for the Kastle repos and the CMPY tickets."""
+        kastle-build-loop for the Kastle repos and the CMPY tickets. With row_id, the ticket takes that row's
+        lease (Store.create_ticket), or the trigger is refused and opens no ticket."""
         if loop:
             Loop(loop)  # an unknown loop raises here, before any write
         decision = gate(trigger, self.rules)
@@ -187,9 +202,14 @@ class Router:
         if not auto_dispatch:
             return Disposition(Outcome.ADMITTED, decision.reason)
         self.store.mark_assessed(trigger.id, "dispatched")
-        ticket = self._open_ticket(
-            trigger, trigger.text, Strength.EXPLICIT, route_loop(loop or DEFAULT_LOOP, trigger.text)
-        )
+        row = RowClaim(row_id, session_id, base_ref, input_sha256, force_same_input)
+        try:
+            ticket = self._open_ticket(
+                trigger, trigger.text, Strength.EXPLICIT, route_loop(loop or DEFAULT_LOOP, trigger.text), row=row
+            )
+        except RowRefusedError as error:
+            self.store.mark_assessed(trigger.id, f"refused: {error}")
+            return Disposition(Outcome.REFUSED, str(error))
         return Disposition(Outcome.DISPATCHED, decision.reason, (ticket.id,))
 
     def dispatch(
@@ -243,6 +263,7 @@ class Router:
         if ticket.status is TicketStatus.ENDED:
             raise ValueError(f"ticket {ticket_id} has already ended")
         self.store.end_ticket(ticket_id)
+        self.store.cancel_row_lease(ticket_id)
         cancelled = f"⏹️ Cancelled · {ticket_title(ticket)} · {ticket.id}\nCancelled by {by}."
         self.store.queue_message(ticket.id, ticket.channel, _finish(cancelled))
         for assignment in self.store.running_assignments():
@@ -456,13 +477,23 @@ class Router:
         repo: str = "",
         title: str = "",
         done_when: str = "",
+        row: RowClaim | None = None,
     ) -> Ticket:
         mandate = Mandate(self.rules.version, goal, strength, trigger.actor, trigger.source, trigger.id)
         source = self.rules.sources.get(trigger.source)
         channel = source.notify if source is not None and source.notify else trigger.channel
         stage = (Stage.PLAN if loop.value in self.plan_loops else Stage.BUILD).value
         ticket, created = self.store.create_ticket(
-            goal, mandate, channel, trigger.thread, loop.value, repo, title=title, done_when=done_when, stage=stage
+            goal,
+            mandate,
+            channel,
+            trigger.thread,
+            loop.value,
+            repo,
+            title=title,
+            done_when=done_when,
+            stage=stage,
+            claim=row,
         )
         if not created:
             return ticket

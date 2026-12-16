@@ -154,7 +154,10 @@ def submit_report(
         {"from": label, "from_allowed_person": trusted, "content": text}
         for label, text, trusted in store.take_inputs(identity.ticket_id)
     ]
+    row = store.row_state(ticket.row_id) if ticket.row_id else None
+    # sa-plan and sa-build read this to stop at MAX_ROW_ATTEMPTS failed attempts.
     result: dict[str, object] = {"reported": state.value, "inputs": inputs}
+    result["row_attempts"] = row["attempts"] if row else 0
     if scope_class:
         result["scope_class"] = store.get_ticket(identity.ticket_id).scope_class
     return result

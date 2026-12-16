@@ -25,6 +25,7 @@ from .domain import (
     Report,
     ReportFields,
     ReportState,
+    RowClaim,
     ScopeClass,
     Stage,
     Strength,
@@ -77,6 +78,23 @@ CREATE TABLE IF NOT EXISTS watchdog_events (
     verdict TEXT NOT NULL, action TEXT NOT NULL, reason TEXT NOT NULL, at REAL NOT NULL, relayed_at REAL
 );
 """
+# One work row (an outside task list entry) has one live ticket and a count of failed attempts.
+_ROW_STATE = """
+CREATE TABLE IF NOT EXISTS row_state (
+    row_id TEXT PRIMARY KEY, active_ticket_id TEXT, lease_until REAL, attempts INTEGER NOT NULL DEFAULT 0,
+    last_input_sha256 TEXT, last_outcome TEXT, last_ticket_id TEXT, updated_at REAL NOT NULL
+)
+"""
+# One stage run of a lane: engine, tokens and quota deltas. The ops scripts write it; the store owns its schema.
+_LANE_USAGE = """
+CREATE TABLE IF NOT EXISTS lane_usage (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, ticket TEXT NOT NULL, stage TEXT NOT NULL,
+    engine TEXT NOT NULL, model TEXT NOT NULL, turns INTEGER, duration_s REAL, input_tokens INTEGER,
+    output_tokens INTEGER, cached_or_thinking_tokens INTEGER, equiv_cost_usd REAL, claude_5h_delta_pct REAL,
+    claude_7d_delta_pct REAL, gemini_5h_delta_pct REAL, gemini_weekly_delta_pct REAL
+)
+"""
+_SCHEMA += f"{_ROW_STATE};\n{_LANE_USAGE};\n"
 
 
 BUSY_TIMEOUT_SECONDS = 5
@@ -86,6 +104,10 @@ _LIVE_STATUSES = (TicketStatus.OPEN.value, TicketStatus.WAITING.value, TicketSta
 
 
 class StaleAssignmentError(PermissionError):
+    pass
+
+
+class RowRefusedError(PermissionError):
     pass
 
 
@@ -113,7 +135,17 @@ _MIGRATIONS = (
     "ALTER TABLE tickets ADD COLUMN verdict_path TEXT",
     "ALTER TABLE tickets ADD COLUMN verdict_sha256 TEXT",
     "ALTER TABLE tickets ADD COLUMN verdict_commit TEXT",
+    "ALTER TABLE tickets ADD COLUMN row_id TEXT",
+    "ALTER TABLE tickets ADD COLUMN session_id TEXT",
+    "ALTER TABLE tickets ADD COLUMN base_ref TEXT",
+    "ALTER TABLE tickets ADD COLUMN input_sha256 TEXT",
+    _ROW_STATE,
+    _LANE_USAGE,
 )
+ROW_LEASE_SECONDS = 600.0
+MAX_ROW_ATTEMPTS = 3
+# A failed attempt that only stalled or ran out of turns (or a cancelled ticket) may run again on the same input.
+_RETRY_SAME_INPUT = ("stalled", "turn_limit", "cancelled")
 SEND_RETRY_BASE_SECONDS = 60.0
 SEND_RETRY_CAP_SECONDS = 1800.0
 MESSAGE_LIMIT = 1900
@@ -255,13 +287,18 @@ class Store:
         title: str = "",
         done_when: str = "",
         stage: str = Stage.BUILD.value,
+        claim: RowClaim | None = None,
     ) -> tuple[Ticket, bool]:
+        """With a row id in claim, the ticket takes the row's lease in the same transaction, or RowRefusedError
+        rolls the ticket back."""
         ticket_id = f"tk-{secrets.token_hex(4)}"
         now = time.time()
+        claim = claim or RowClaim("")
         with self._connect() as connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO tickets (id, goal, mandate, channel, status, created_at, trigger_id, loop, "
-                "repo, title, done_when, stage) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "repo, title, done_when, stage, row_id, session_id, base_ref, input_sha256) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ticket_id,
                     goal,
@@ -275,13 +312,34 @@ class Store:
                     title,
                     done_when,
                     stage,
+                    claim.row_id,
+                    claim.session_id,
+                    claim.base_ref,
+                    claim.input_sha256,
                 ),
             )
             if cursor.rowcount == 1:
+                if claim.row_id:
+                    _claim_row(connection, ticket_id, claim, now)
                 if thread:
                     connection.execute("INSERT INTO subscriptions VALUES (?,?)", (thread, ticket_id))
                 ticket = Ticket(
-                    ticket_id, goal, mandate, channel, TicketStatus.OPEN, loop, repo, "", title, done_when, now, stage
+                    ticket_id,
+                    goal,
+                    mandate,
+                    channel,
+                    TicketStatus.OPEN,
+                    loop,
+                    repo,
+                    "",
+                    title,
+                    done_when,
+                    now,
+                    stage,
+                    row_id=claim.row_id,
+                    session_id=claim.session_id,
+                    base_ref=claim.base_ref,
+                    input_sha256=claim.input_sha256,
                 )
                 return ticket, True
             row = connection.execute("SELECT * FROM tickets WHERE trigger_id = ?", (mandate.trigger_id,)).fetchone()
@@ -496,6 +554,13 @@ class Store:
                 )
                 status = TicketStatus.WAITING if state is ReportState.BLOCKED else TicketStatus.ENDED
                 connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (status.value, row["ticket_id"]))
+            if state is ReportState.PROGRESS:
+                _renew_row_lease(connection, row["ticket_id"], now)
+            elif state is ReportState.READY:
+                _release_row(connection, row["ticket_id"], now, "ready", reset=True)
+            elif state in FINAL_REPORT_STATES:
+                text = f"{summary}\n{fields.details if fields else ''}"
+                _release_row(connection, row["ticket_id"], now, _failed_outcome(text), failed=True)
         return Report(assignment_id, row["ticket_id"], state, summary, question, now, fields, style_fail)
 
     def approve_plan(
@@ -545,8 +610,34 @@ class Store:
                 "UPDATE tickets SET stage = ?, plan_path = ?, plan_sha256 = ?, resumed_at = ? WHERE id = ?",
                 (Stage.BUILD.value, plan_path, plan_sha256, now, ticket_id),
             )
+            _renew_row_lease(connection, ticket_id, now)
             ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         return _ticket_from_row(ticket)
+
+    def cancel_row_lease(self, ticket_id: str) -> None:
+        """Free the row of a cancelled ticket. A cancel is no failed attempt."""
+        with self._connect() as connection:
+            _release_row(connection, ticket_id, time.time(), "cancelled")
+
+    def reset_row(self, row_id: str) -> None:
+        """After triage: forget the failed attempts and any lease, so the row may open a ticket again."""
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO row_state (row_id, attempts, last_outcome, updated_at) VALUES (?, 0, 'reset', ?) "
+                "ON CONFLICT(row_id) DO UPDATE SET attempts = 0, active_ticket_id = NULL, lease_until = NULL, "
+                "last_outcome = 'reset', updated_at = excluded.updated_at",
+                (row_id, time.time()),
+            )
+
+    def row_state(self, row_id: str) -> dict[str, object] | None:
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM row_state WHERE row_id = ?", (row_id,)).fetchone()
+        return dict(row) if row else None
+
+    def row_states(self) -> list[dict[str, object]]:
+        with self._connect() as connection:
+            rows = connection.execute("SELECT * FROM row_state ORDER BY updated_at DESC, rowid DESC").fetchall()
+        return [dict(row) for row in rows]
 
     def assignment_ticket(self, assignment_id: str, token: str) -> str:
         """The ticket of a running assignment, checked against its token: the assignment row, not the worker's
@@ -966,6 +1057,86 @@ def _running_assignment(connection: sqlite3.Connection, assignment_id: str, toke
     return row
 
 
+def _claim_row(connection: sqlite3.Connection, ticket_id: str, claim: RowClaim, now: float) -> None:
+    """Refuse a ticket for a live row, a row at MAX_ROW_ATTEMPTS, or the input of a failed attempt; else lease the
+    row to ticket_id. A lease whose ticket ended, or expired with no worker running, is stale and is taken over."""
+    state = connection.execute("SELECT * FROM row_state WHERE row_id = ?", (claim.row_id,)).fetchone()
+    if state is not None:
+        active, attempts = state["active_ticket_id"], state["attempts"]
+        if active and _lease_is_live(connection, active, state["lease_until"], now):
+            raise RowRefusedError(f"row {claim.row_id} is already active as {active}")
+        if attempts >= MAX_ROW_ATTEMPTS:
+            raise RowRefusedError(
+                f"row {claim.row_id} reached {MAX_ROW_ATTEMPTS} failed attempts "
+                f"(last ticket {state['last_ticket_id']}); run superagent row-reset {claim.row_id} after triage"
+            )
+        if (
+            claim.input_sha256
+            and attempts > 0
+            and state["last_input_sha256"] == claim.input_sha256
+            and not claim.force_same_input
+            and state["last_outcome"] not in _RETRY_SAME_INPUT
+        ):
+            raise RowRefusedError(
+                f"same input as failed attempt {attempts} ({state['last_ticket_id']}): "
+                "change the ticket/base or pass --force-same-input"
+            )
+    connection.execute(
+        "INSERT INTO row_state (row_id, active_ticket_id, lease_until, last_input_sha256, updated_at) "
+        "VALUES (?,?,?,?,?) ON CONFLICT(row_id) DO UPDATE SET active_ticket_id = excluded.active_ticket_id, "
+        "lease_until = excluded.lease_until, updated_at = excluded.updated_at, "
+        "last_input_sha256 = COALESCE(excluded.last_input_sha256, row_state.last_input_sha256)",
+        (claim.row_id, ticket_id, now + ROW_LEASE_SECONDS, claim.input_sha256 or None, now),
+    )
+
+
+def _lease_is_live(connection: sqlite3.Connection, ticket_id: str, lease_until: float | None, now: float) -> bool:
+    ticket = connection.execute("SELECT status FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+    if ticket is None or ticket["status"] == TicketStatus.ENDED.value:
+        return False
+    if lease_until is None or lease_until > now or ticket["status"] != TicketStatus.OPEN.value:
+        return True
+    running = connection.execute(
+        "SELECT 1 FROM assignments WHERE ticket_id = ? AND status = ?", (ticket_id, AssignmentStatus.RUNNING.value)
+    ).fetchone()
+    return running is not None
+
+
+def _renew_row_lease(connection: sqlite3.Connection, ticket_id: str, now: float) -> None:
+    connection.execute(
+        "UPDATE row_state SET lease_until = ?, updated_at = ? WHERE active_ticket_id = ?",
+        (now + ROW_LEASE_SECONDS, now, ticket_id),
+    )
+
+
+def _release_row(
+    connection: sqlite3.Connection,
+    ticket_id: str,
+    now: float,
+    outcome: str,
+    *,
+    reset: bool = False,
+    failed: bool = False,
+) -> None:
+    """Free the row ticket_id holds and record how it ended: reset clears the failed attempts, failed counts one.
+    A ticket that lost its row changes nothing."""
+    connection.execute(
+        "UPDATE row_state SET active_ticket_id = NULL, lease_until = NULL, "
+        "attempts = CASE WHEN ? THEN 0 ELSE attempts + ? END, last_outcome = ?, last_ticket_id = ?, updated_at = ? "
+        "WHERE active_ticket_id = ?",
+        (reset, int(failed), outcome, ticket_id, now, ticket_id),
+    )
+
+
+def _failed_outcome(text: str) -> str:
+    text = text.lower()
+    if any(word in text for word in ("turn_limit", "ran out of turns", "oversized_or_stuck")):
+        return "turn_limit"
+    if any(word in text for word in ("stalled", "ran out of time", "timeout")):
+        return "stalled"
+    return "failed"
+
+
 def _json(fields: ReportFields | None) -> str | None:
     return None if fields is None else json.dumps(asdict(fields))
 
@@ -1083,6 +1254,10 @@ def _ticket_from_row(row: sqlite3.Row) -> Ticket:
         row["verdict_path"] or "",
         row["verdict_sha256"] or "",
         row["verdict_commit"] or "",
+        row["row_id"] or "",
+        row["session_id"] or "",
+        row["base_ref"] or "",
+        row["input_sha256"] or "",
     )
 
 

@@ -120,6 +120,21 @@ class Ticket:
     verdict_path: str = ""
     verdict_sha256: str = ""
     verdict_commit: str = ""
+    row_id: str = ""
+    session_id: str = ""
+    base_ref: str = ""
+    input_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class RowClaim:
+    """The work row a ticket opens for: one live ticket per row, and a cap on failed attempts."""
+
+    row_id: str
+    session_id: str = ""
+    base_ref: str = ""
+    input_sha256: str = ""
+    force_same_input: bool = False
 
 
 @dataclass(frozen=True)
