@@ -18,7 +18,7 @@ from .agents import redact
 from .brief import BriefSettings, build_brief
 from .config import DB_FILENAME, WORKDIRS_DIRNAME, Config, load_config
 from .connectors import Connector, build_connector
-from .domain import Ticket
+from .domain import DEFAULT_LOOP, Loop, Ticket
 from .ledger import Ledger
 from .polling import SourceWarning, poll_sources
 from .router import Assessor, Router, Sender, chat_safe, strip_links
@@ -66,7 +66,8 @@ def open_runtime(home: Path) -> Runtime:
         config.worker_argv, home / WORKDIRS_DIRNAME, plan_argv=config.plan_argv, staged_argv=config.staged_argv
     )
     plan_loops = frozenset(config.plan_loops) if config.plan_argv else frozenset()
-    router = Router(Store(db_path), config.rules, backend, config.max_running, plan_loops)
+    default_loop = Loop.CLAUDE_ASSISTED if (config.worker_argv and not config.staged_argv) else DEFAULT_LOOP
+    router = Router(Store(db_path), config.rules, backend, config.max_running, plan_loops, default_loop=default_loop)
     backend.on_exit = router.start_queued
     connectors = {spec.name: build_connector(spec) for spec in config.connectors}
     return Runtime(home, config, router, Ledger(db_path), connectors)

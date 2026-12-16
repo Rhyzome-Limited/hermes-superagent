@@ -11,11 +11,20 @@ from pathlib import Path
 import pytest
 
 from superagent import cli
-from superagent.domain import ReportFields, ReportState, Trigger
+from superagent.domain import Loop, ReportFields, ReportState, TicketStatus, Trigger
 from superagent.gate import Rules
 from superagent.reporting import WorkerIdentity, submit_report
 from superagent.router import Outcome, Router
-from superagent.store import _MIGRATIONS, _SCHEMA, MAX_ROW_ATTEMPTS, ROW_LEASE_SECONDS, Store
+from superagent.runtime import open_runtime
+from superagent.store import (
+    _MIGRATIONS,
+    _SCHEMA,
+    MAX_ROW_ATTEMPTS,
+    ROW_LEASE_SECONDS,
+    RowRefusedError,
+    StaleAssignmentError,
+    Store,
+)
 
 from .conftest import FakeBackend
 from .test_plan_stage import marker_argv, write_home
@@ -104,7 +113,7 @@ def test_a_second_ingest_for_a_live_row_is_refused_and_opens_no_ticket(router: R
     ticket = store.get_ticket(ticket_id)
     assert (ticket.row_id, ticket.session_id, ticket.base_ref, ticket.input_sha256) == ("row-1", "s1", "main", SHA_A)
     state = row(store)
-    assert state["active_ticket_id"] == ticket_id and state["last_input_sha256"] == SHA_A
+    assert state["active_ticket_id"] == ticket_id and state["last_input_sha256"] is None
     assert float(state["lease_until"]) > time.time() + ROW_LEASE_SECONDS - 60  # type: ignore[arg-type]
     outcome, reason = ingest(router, 2)
     assert outcome is Outcome.REFUSED
@@ -145,7 +154,26 @@ def test_an_expired_lease_with_no_running_worker_frees_its_row(router: Router, s
     assert ingest(router, 2)[0] is Outcome.REFUSED  # its worker still runs
     for assignment in store.running_assignments():
         store.end_assignment(assignment.id)
-    assert ingest(router, 3)[0] is Outcome.DISPATCHED
+    outcome, replacement = ingest(router, 3)
+    assert outcome is Outcome.DISPATCHED
+    # Superseded ticket is ended atomically so watchdog orphan recovery cannot restart it alongside replacement.
+    assert store.get_ticket(first).status is TicketStatus.ENDED
+    assert store.orphaned_tickets(0.0) == []
+    assert store.create_assignment(first) is None
+    assert row(store)["active_ticket_id"] == replacement
+
+
+def test_row_bearing_ingest_on_shared_thread_does_not_pass_through(router: Router, store: Store) -> None:
+    t1 = Trigger("th1", "chat", "shared-thread", "alice", "first task", "chat:dm", True)
+    d1 = router.ingest(t1, loop="build-loop", row_id="row-1")
+    assert d1.outcome is Outcome.DISPATCHED
+    t2 = Trigger("th2", "chat", "shared-thread", "alice", "second task", "chat:dm", True)
+    d2 = router.ingest(t2, loop="build-loop", row_id="row-1")
+    assert d2.outcome is Outcome.REFUSED
+    t3 = Trigger("th3", "chat", "shared-thread", "alice", "other row task", "chat:dm", True)
+    d3 = router.ingest(t3, loop="build-loop", row_id="row-2")
+    assert d3.outcome is Outcome.DISPATCHED
+    assert row(store, "row-2")["active_ticket_id"] == d3.ticket_ids[0]
 
 
 # 3. Progress renews the lease, and a cancel frees the row without counting an attempt.
@@ -153,12 +181,15 @@ def test_an_expired_lease_with_no_running_worker_frees_its_row(router: Router, s
 
 def test_progress_renews_the_lease_and_cancel_frees_the_row(router: Router, store: Store, backend: FakeBackend) -> None:
     _, ticket_id = ingest(router, 1)
+    assignment, token = running(store, backend, ticket_id)
     with sqlite3.connect(store.path) as connection:
         connection.execute("UPDATE row_state SET lease_until = 1")
     connection.close()
-    store.add_report(*running(store, backend, ticket_id), ReportState.PROGRESS, "half way")
+    store.add_report(assignment, token, ReportState.PROGRESS, "half way")
     assert float(row(store)["lease_until"]) > time.time() + ROW_LEASE_SECONDS - 60  # type: ignore[arg-type]
     router.cancel(ticket_id, "an operator")
+    with pytest.raises(StaleAssignmentError):
+        store.add_report(assignment, token, ReportState.FAILED, "late failure after cancel")
     state = row(store)
     assert (state["active_ticket_id"], state["lease_until"], state["attempts"]) == (None, None, 0)
     assert (state["last_outcome"], state["last_ticket_id"]) == ("cancelled", ticket_id)
@@ -171,12 +202,31 @@ def test_progress_renews_the_lease_and_cancel_frees_the_row(router: Router, stor
 def test_the_same_input_as_a_failed_attempt_is_refused(router: Router, store: Store, backend: FakeBackend) -> None:
     _, first = ingest(router, 1, sha=SHA_A)
     fail(store, backend, first)
-    assert (row(store)["attempts"], row(store)["last_outcome"]) == (1, "failed")
+    assert (row(store)["attempts"], row(store)["last_outcome"], row(store)["last_input_sha256"]) == (1, "failed", SHA_A)
     outcome, reason = ingest(router, 2, sha=SHA_A)
     assert outcome is Outcome.REFUSED
     assert reason == f"same input as failed attempt 1 ({first}): change the ticket/base or pass --force-same-input"
-    assert ingest(router, 3, sha=SHA_B)[0] is Outcome.DISPATCHED
+    outcome, third = ingest(router, 3, sha=SHA_B)
+    assert outcome is Outcome.DISPATCHED
+    # Until third finishes, last_input_sha256 stays paired with first's failed outcome.
+    assert row(store)["last_input_sha256"] == SHA_A
+    fail(store, backend, third)
     assert row(store)["last_input_sha256"] == SHA_B
+
+
+def test_an_expired_second_claim_does_not_mark_its_input_failed(
+    router: Router, store: Store, backend: FakeBackend
+) -> None:
+    _, first = ingest(router, 1, sha=SHA_A)
+    fail(store, backend, first)
+    _, second = ingest(router, 2, sha=SHA_B)
+    for assignment in store.running_assignments():
+        store.end_assignment(assignment.id)
+    with sqlite3.connect(store.path) as connection:
+        connection.execute("UPDATE row_state SET lease_until = 1")
+    connection.close()
+    assert ingest(router, 3, sha=SHA_A)[0] is Outcome.REFUSED
+    assert ingest(router, 4, sha=SHA_B)[0] is Outcome.DISPATCHED
 
 
 def test_the_same_input_is_forced_through(router: Router, store: Store, backend: FakeBackend) -> None:
@@ -192,7 +242,8 @@ def test_cancelling_a_second_attempt_does_not_block_its_input(
     fail(store, backend, first)
     _, second = ingest(router, 2, sha=SHA_B)
     router.cancel(second, "an operator")
-    assert ingest(router, 3, sha=SHA_B)[0] is Outcome.DISPATCHED
+    assert ingest(router, 3, sha=SHA_A)[0] is Outcome.REFUSED
+    assert ingest(router, 4, sha=SHA_B)[0] is Outcome.DISPATCHED
 
 
 @pytest.mark.parametrize(
@@ -285,6 +336,12 @@ def test_the_row_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     assert json.loads(capsys.readouterr().out)["active_ticket_id"] == first["tickets"][0]
     assert cli.main([*base, "row-state", "nope"]) == 0
     assert json.loads(capsys.readouterr().out) is None
+    assert cli.main([*base, "row-reset", "row-1"]) == 1
+    assert "still active" in json.loads(capsys.readouterr().err)["error"]
+    with pytest.raises(RowRefusedError, match="still active"):
+        open_runtime(home).store.reset_row("row-1")
+    assert cli.main([*base, "cancel", first["tickets"][0]]) == 0
+    capsys.readouterr()
     assert cli.main([*base, "row-reset", "row-1"]) == 0
     assert json.loads(capsys.readouterr().out) == {"row_id": "row-1", "attempts": 0}
     assert cli.main([*base, "row-reset", "row-2"]) == 0  # an unknown row is created
@@ -294,3 +351,11 @@ def test_the_row_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]
     assert [state["row_id"] for state in states] == ["row-2", "row-1"]
     assert {state["last_outcome"] for state in states} == {"reset"}
     assert all(state["active_ticket_id"] is None for state in states)
+
+
+def test_worker_only_runtime_falls_back_to_claude_assisted_default_loop(tmp_path: Path) -> None:
+    home = write_home(tmp_path, "", json.dumps(marker_argv("ran-worker")))
+    runtime = open_runtime(home)
+    assert runtime.router.default_loop is Loop.CLAUDE_ASSISTED
+    disposition = runtime.router.ingest(Trigger("gh1", "chat", "", "alice", "fix bug", "chat:dm", True))
+    assert runtime.store.get_ticket(disposition.ticket_ids[0]).loop == Loop.CLAUDE_ASSISTED.value

@@ -160,6 +160,8 @@ class Router:
         backend: WorkerBackend,
         max_running: int = DEFAULT_MAX_RUNNING,
         plan_loops: frozenset[str] = frozenset(),
+        *,
+        default_loop: Loop = DEFAULT_LOOP,
     ) -> None:
         self.store = store
         self.rules = rules
@@ -167,6 +169,7 @@ class Router:
         self.max_running = max_running
         # A new ticket on one of these loops starts in stage plan. Empty when [plan] argv is not set.
         self.plan_loops = plan_loops
+        self.default_loop = default_loop
 
     def ingest(
         self,
@@ -188,13 +191,14 @@ class Router:
         decision = gate(trigger, self.rules)
         if not self.store.record_trigger(trigger, decision.admission, decision.reason, self.rules.version):
             return Disposition(Outcome.DUPLICATE, "trigger already recorded")
-        subscribers = [
-            ticket_id
-            for ticket_id in self.store.subscribers(trigger.thread)
-            if self.store.get_ticket(ticket_id).mandate.source == trigger.source
-        ]
-        if subscribers and self._may_reach_workers(trigger):
-            return self._pass_through(trigger, subscribers)
+        if not row_id:
+            subscribers = [
+                ticket_id
+                for ticket_id in self.store.subscribers(trigger.thread)
+                if self.store.get_ticket(ticket_id).mandate.source == trigger.source
+            ]
+            if subscribers and self._may_reach_workers(trigger):
+                return self._pass_through(trigger, subscribers)
         if decision.admission is Admission.IGNORE:
             return Disposition(Outcome.IGNORED, decision.reason)
         if decision.admission is Admission.CANDIDATE:
@@ -205,7 +209,7 @@ class Router:
         row = RowClaim(row_id, session_id, base_ref, input_sha256, force_same_input)
         try:
             ticket = self._open_ticket(
-                trigger, trigger.text, Strength.EXPLICIT, route_loop(loop or DEFAULT_LOOP, trigger.text), row=row
+                trigger, trigger.text, Strength.EXPLICIT, route_loop(loop or self.default_loop, trigger.text), row=row
             )
         except RowRefusedError as error:
             self.store.mark_assessed(trigger.id, f"refused: {error}")
@@ -260,15 +264,11 @@ class Router:
 
     def cancel(self, ticket_id: str, by: str) -> Ticket:
         ticket = self.store.get_ticket(ticket_id)
-        if ticket.status is TicketStatus.ENDED:
-            raise ValueError(f"ticket {ticket_id} has already ended")
-        self.store.end_ticket(ticket_id)
-        self.store.cancel_row_lease(ticket_id)
+        assignments = self.store.cancel_ticket(ticket_id)
         cancelled = f"⏹️ Cancelled · {ticket_title(ticket)} · {ticket.id}\nCancelled by {by}."
         self.store.queue_message(ticket.id, ticket.channel, _finish(cancelled))
-        for assignment in self.store.running_assignments():
-            if assignment.ticket_id == ticket_id and self.store.end_assignment(assignment.id):
-                self.backend.stop(assignment)
+        for assignment in assignments:
+            self.backend.stop(assignment)
         self.start_queued()
         return self.store.get_ticket(ticket_id)
 
@@ -308,7 +308,7 @@ class Router:
                 self.store.mark_assessed(trigger.id, f"recorded by {assessment.rule}: {assessment.goal}")
                 continue
             self.store.mark_assessed(trigger.id, f"accepted by {assessment.rule}")
-            loop = route_loop(DEFAULT_LOOP, assessment.goal)
+            loop = route_loop(self.default_loop, assessment.goal)
             tickets.append(self._open_ticket(trigger, assessment.goal, Strength.INFERRED, loop))
         return tickets
 

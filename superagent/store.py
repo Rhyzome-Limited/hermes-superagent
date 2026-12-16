@@ -378,8 +378,35 @@ class Store:
         with self._connect() as connection:
             connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (status.value, ticket_id))
 
-    def end_ticket(self, ticket_id: str) -> None:
-        self.set_ticket_status(ticket_id, TicketStatus.ENDED)
+    def end_ticket(self, ticket_id: str, *, failed_outcome: str = "") -> None:
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (TicketStatus.ENDED.value, ticket_id))
+            if failed_outcome:
+                _release_row(connection, ticket_id, now, failed_outcome, failed=True)
+            else:
+                _release_row(connection, ticket_id, now, "ended")
+
+    def cancel_ticket(self, ticket_id: str) -> list[Assignment]:
+        """Atomically end a live ticket, revoke its running assignments, and release any row lease."""
+        now = time.time()
+        with self._connect() as connection:
+            row = connection.execute("SELECT status FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"no such ticket: {ticket_id}")
+            if row["status"] == TicketStatus.ENDED.value:
+                raise ValueError(f"ticket {ticket_id} has already ended")
+            running = connection.execute(
+                "SELECT * FROM assignments WHERE ticket_id = ? AND status = ? ORDER BY started_at",
+                (ticket_id, AssignmentStatus.RUNNING.value),
+            ).fetchall()
+            connection.execute(
+                "UPDATE assignments SET status = ?, ended_at = ? WHERE ticket_id = ? AND status = ?",
+                (AssignmentStatus.ENDED.value, now, ticket_id, AssignmentStatus.RUNNING.value),
+            )
+            connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (TicketStatus.ENDED.value, ticket_id))
+            _release_row(connection, ticket_id, now, "cancelled")
+        return [replace(_assignment_from_row(item), status=AssignmentStatus.ENDED) for item in running]
 
     def orphaned_tickets(self, older_than_seconds: float) -> list[Ticket]:
         cutoff = time.time() - older_than_seconds
@@ -407,6 +434,8 @@ class Store:
             status = connection.execute("SELECT status FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
             if status is None or status["status"] != TicketStatus.OPEN.value:
                 return None
+            if not _owns_row(connection, ticket_id):
+                return None
             if _at_capacity(connection, ticket_id, max_running):
                 _queue_ticket(connection, ticket_id)
                 return None
@@ -415,6 +444,8 @@ class Store:
     def resume_waiting_ticket(self, ticket_id: str, max_running: int | None = None) -> tuple[Assignment, str] | None:
         now = time.time()
         with self._connect() as connection:
+            if not _owns_row(connection, ticket_id):
+                return None
             cursor = connection.execute(
                 "UPDATE tickets SET status = ?, resumed_at = ? WHERE id = ? AND status = ?",
                 (TicketStatus.OPEN.value, now, ticket_id, TicketStatus.WAITING.value),
@@ -431,17 +462,20 @@ class Store:
         with self._connect() as connection:
             if _at_capacity(connection, "", max_running):
                 return None
-            row = connection.execute(
-                "SELECT * FROM tickets WHERE status = ? ORDER BY queued_at, created_at, rowid LIMIT 1",
+            rows = connection.execute(
+                "SELECT * FROM tickets WHERE status = ? ORDER BY queued_at, created_at, rowid",
                 (TicketStatus.QUEUED.value,),
-            ).fetchone()
-            if row is None:
-                return None
-            connection.execute(
-                "UPDATE tickets SET status = ?, queued_at = NULL WHERE id = ?", (TicketStatus.OPEN.value, row["id"])
-            )
-            assignment, token = _insert_assignment(connection, row["id"])
-            return replace(_ticket_from_row(row), status=TicketStatus.OPEN), assignment, token
+            ).fetchall()
+            for row in rows:
+                if not _owns_row(connection, row["id"]):
+                    continue
+                connection.execute(
+                    "UPDATE tickets SET status = ?, queued_at = NULL WHERE id = ?",
+                    (TicketStatus.OPEN.value, row["id"]),
+                )
+                assignment, token = _insert_assignment(connection, row["id"])
+                return replace(_ticket_from_row(row), status=TicketStatus.OPEN), assignment, token
+            return None
 
     def set_assignment_pid(self, assignment_id: str, pid: int) -> None:
         with self._connect() as connection:
@@ -620,13 +654,22 @@ class Store:
             _release_row(connection, ticket_id, time.time(), "cancelled")
 
     def reset_row(self, row_id: str) -> None:
-        """After triage: forget the failed attempts and any lease, so the row may open a ticket again."""
+        """After triage: forget the failed attempts and any stale lease; refuse if the row still has a live ticket."""
+        now = time.time()
         with self._connect() as connection:
+            state = connection.execute(
+                "SELECT active_ticket_id, lease_until FROM row_state WHERE row_id = ?", (row_id,)
+            ).fetchone()
+            if state is not None and state["active_ticket_id"]:
+                active = str(state["active_ticket_id"])
+                if _lease_is_live(connection, active, state["lease_until"], now):
+                    raise RowRefusedError(f"row {row_id} is still active as {active}; cancel it before row-reset")
+                _retire_superseded_ticket(connection, active, now)
             connection.execute(
                 "INSERT INTO row_state (row_id, attempts, last_outcome, updated_at) VALUES (?, 0, 'reset', ?) "
                 "ON CONFLICT(row_id) DO UPDATE SET attempts = 0, active_ticket_id = NULL, lease_until = NULL, "
-                "last_outcome = 'reset', updated_at = excluded.updated_at",
-                (row_id, time.time()),
+                "last_input_sha256 = NULL, last_outcome = 'reset', updated_at = excluded.updated_at",
+                (row_id, now),
             )
 
     def row_state(self, row_id: str) -> dict[str, object] | None:
@@ -1063,8 +1106,10 @@ def _claim_row(connection: sqlite3.Connection, ticket_id: str, claim: RowClaim, 
     state = connection.execute("SELECT * FROM row_state WHERE row_id = ?", (claim.row_id,)).fetchone()
     if state is not None:
         active, attempts = state["active_ticket_id"], state["attempts"]
-        if active and _lease_is_live(connection, active, state["lease_until"], now):
-            raise RowRefusedError(f"row {claim.row_id} is already active as {active}")
+        if active:
+            if _lease_is_live(connection, str(active), state["lease_until"], now):
+                raise RowRefusedError(f"row {claim.row_id} is already active as {active}")
+            _retire_superseded_ticket(connection, str(active), now)
         if attempts >= MAX_ROW_ATTEMPTS:
             raise RowRefusedError(
                 f"row {claim.row_id} reached {MAX_ROW_ATTEMPTS} failed attempts "
@@ -1082,12 +1127,34 @@ def _claim_row(connection: sqlite3.Connection, ticket_id: str, claim: RowClaim, 
                 "change the ticket/base or pass --force-same-input"
             )
     connection.execute(
-        "INSERT INTO row_state (row_id, active_ticket_id, lease_until, last_input_sha256, updated_at) "
-        "VALUES (?,?,?,?,?) ON CONFLICT(row_id) DO UPDATE SET active_ticket_id = excluded.active_ticket_id, "
-        "lease_until = excluded.lease_until, updated_at = excluded.updated_at, "
-        "last_input_sha256 = COALESCE(excluded.last_input_sha256, row_state.last_input_sha256)",
-        (claim.row_id, ticket_id, now + ROW_LEASE_SECONDS, claim.input_sha256 or None, now),
+        "INSERT INTO row_state (row_id, active_ticket_id, lease_until, updated_at) "
+        "VALUES (?,?,?,?) ON CONFLICT(row_id) DO UPDATE SET active_ticket_id = excluded.active_ticket_id, "
+        "lease_until = excluded.lease_until, updated_at = excluded.updated_at",
+        (claim.row_id, ticket_id, now + ROW_LEASE_SECONDS, now),
     )
+
+
+def _retire_superseded_ticket(connection: sqlite3.Connection, ticket_id: str, now: float) -> None:
+    connection.execute(
+        "UPDATE assignments SET status = ?, ended_at = ? WHERE ticket_id = ? AND status = ?",
+        (AssignmentStatus.ENDED.value, now, ticket_id, AssignmentStatus.RUNNING.value),
+    )
+    connection.execute(
+        "UPDATE tickets SET status = ? WHERE id = ? AND status != ?",
+        (TicketStatus.ENDED.value, ticket_id, TicketStatus.ENDED.value),
+    )
+
+
+def _owns_row(connection: sqlite3.Connection, ticket_id: str) -> bool:
+    ticket = connection.execute("SELECT row_id FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+    row_id = (ticket["row_id"] or "") if ticket is not None else ""
+    if not row_id:
+        return True
+    state = connection.execute("SELECT active_ticket_id FROM row_state WHERE row_id = ?", (row_id,)).fetchone()
+    if state is not None and state["active_ticket_id"] not in (None, ticket_id):
+        _retire_superseded_ticket(connection, ticket_id, time.time())
+        return False
+    return True
 
 
 def _lease_is_live(connection: sqlite3.Connection, ticket_id: str, lease_until: float | None, now: float) -> bool:
@@ -1120,11 +1187,22 @@ def _release_row(
 ) -> None:
     """Free the row ticket_id holds and record how it ended: reset clears the failed attempts, failed counts one.
     A ticket that lost its row changes nothing."""
+    if reset or failed:
+        ticket_row = connection.execute("SELECT input_sha256 FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        ticket_sha = (ticket_row["input_sha256"] or None) if ticket_row is not None else None
+        connection.execute(
+            "UPDATE row_state SET active_ticket_id = NULL, lease_until = NULL, "
+            "attempts = CASE WHEN ? THEN 0 ELSE attempts + ? END, last_outcome = ?, last_ticket_id = ?, "
+            "last_input_sha256 = COALESCE(?, last_input_sha256), updated_at = ? WHERE active_ticket_id = ?",
+            (reset, int(failed), outcome, ticket_id, ticket_sha, now, ticket_id),
+        )
+        return
     connection.execute(
         "UPDATE row_state SET active_ticket_id = NULL, lease_until = NULL, "
-        "attempts = CASE WHEN ? THEN 0 ELSE attempts + ? END, last_outcome = ?, last_ticket_id = ?, updated_at = ? "
+        "last_outcome = CASE WHEN attempts = 0 THEN ? ELSE last_outcome END, "
+        "last_ticket_id = CASE WHEN attempts = 0 THEN ? ELSE last_ticket_id END, updated_at = ? "
         "WHERE active_ticket_id = ?",
-        (reset, int(failed), outcome, ticket_id, now, ticket_id),
+        (outcome, ticket_id, now, ticket_id),
     )
 
 

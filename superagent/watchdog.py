@@ -112,7 +112,7 @@ def apply_repair(
     if action is RepairAction.RESTART:
         router.start_worker(ticket, end_on_failure=True)
         return
-    router.store.end_ticket(ticket.id)
+    router.store.end_ticket(ticket.id, failed_outcome="stalled")
 
 
 def check_once(
@@ -150,7 +150,7 @@ def check_once(
                 apply_repair(action, router, ticket, assignment, judgement)
             except WorkerStopError as error:
                 results.append(_escalate_unstoppable(router, ticket.id, assignment.id, error))
-                router.store.end_ticket(ticket.id)
+                router.store.end_ticket(ticket.id, failed_outcome="stalled")
                 router.store.mark_reaped(assignment.id)
                 continue
         results.append(CheckResult(assignment.id, ticket.id, judgement.verdict, action, judgement.reason))
@@ -183,7 +183,7 @@ def _repair_orphan(router: Router, ticket: Ticket, policy: WatchdogPolicy) -> Ch
     if action is RepairAction.RESTART:
         router.start_worker(ticket, end_on_failure=True)
     else:
-        router.store.end_ticket(ticket.id)
+        router.store.end_ticket(ticket.id, failed_outcome="stalled")
     return CheckResult(_NO_ASSIGNMENT, ticket.id, Verdict.STUCK, action, reason)
 
 

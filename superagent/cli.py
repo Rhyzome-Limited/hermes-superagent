@@ -21,6 +21,7 @@ from .ledger import Item, ItemState, Ledger, LedgerError
 from .reporting import identity_from_workdir, report_fields, submit_report
 from .router import Assessor
 from .runtime import open_runtime, save_brief, tick
+from .store import RowRefusedError
 from .watchdog import DriftJudge
 
 _WORKER_STATES = [state.value for state in ReportState]
@@ -202,7 +203,11 @@ def run(
         print(json.dumps(messages, indent=1))
         return 0
     if args.superagent_command == "row-reset":
-        runtime.store.reset_row(args.row_id)
+        try:
+            runtime.store.reset_row(args.row_id)
+        except RowRefusedError as error:
+            print(json.dumps({"error": str(error)}), file=sys.stderr)
+            return 1
         print(json.dumps({"row_id": args.row_id, "attempts": 0}))
         return 0
     if args.superagent_command == "row-state":
