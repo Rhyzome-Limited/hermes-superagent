@@ -595,8 +595,8 @@ def test_a_staged_ticket_needs_no_verdict_for_any_other_state(
 SCHEMA_VERSION_BEFORE_VERDICT = 15
 
 
-def test_the_verdict_columns_are_the_last_migrations() -> None:
-    assert _MIGRATIONS[SCHEMA_VERSION_BEFORE_VERDICT:] == (
+def test_the_verdict_columns_follow_schema_version_15() -> None:
+    assert _MIGRATIONS[SCHEMA_VERSION_BEFORE_VERDICT : SCHEMA_VERSION_BEFORE_VERDICT + 3] == (
         "ALTER TABLE tickets ADD COLUMN verdict_path TEXT",
         "ALTER TABLE tickets ADD COLUMN verdict_sha256 TEXT",
         "ALTER TABLE tickets ADD COLUMN verdict_commit TEXT",
