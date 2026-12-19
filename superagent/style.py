@@ -66,6 +66,12 @@ class Problem(NamedTuple):
     message: str
 
 
+def plain_text(text: str) -> str:
+    """Remove the marks the rules reject: parentheses become a space, ";" and "·" end the sentence."""
+    text = re.sub(r"\s*[;·]\s*", ". ", text.replace("(", " ").replace(")", " "))
+    return " ".join(text.split())
+
+
 def check_field(field: str, text: str, max_words: int | None = None) -> list[Problem]:
     """The A.2 rules for one field, plus its own word limit."""
     problems = _rules(field, text)

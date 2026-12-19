@@ -598,9 +598,12 @@ def _render_report(report: Report, ticket: Ticket) -> str | None:
     details = f'Send "details {ticket.id}"'
     reply = APPROVE_HINT.format(ticket=ticket.id) if fields and fields.approve else REPLY_HINT
     if report.style_fail:
+        question = _sentence(style.plain_text(report.question))
+        if not question or style.check_field("question", question):
+            question = f"The worker has a question. {details} to read it."
         lines += {
             ReportState.READY: [f"Gate passed. {details} for more."],
-            ReportState.BLOCKED: [f"The worker has a question. {details} to read it.", reply],
+            ReportState.BLOCKED: [question, reply],
             ReportState.FAILED: [f"The worker could not finish. {details} for more."],
         }[report.state]
     elif fields is None:  # stored before schema v2: its free text is all there is
