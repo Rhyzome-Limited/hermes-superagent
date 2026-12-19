@@ -142,6 +142,42 @@ def test_a_style_fail_approval_park_still_names_the_reply() -> None:
     )
 
 
+def _blocked_style_fail(question: str) -> str:
+    failed = Report("as-1", "tk-1a2b3c4d", ReportState.BLOCKED, "x", question, 0.0, ReportFields(), style_fail=True)
+    return _render_report(failed, ticket("tk-1a2b3c4d", "Knowledge door v2")) or ""
+
+
+def test_a_style_fail_blocked_report_still_shows_the_question() -> None:
+    text = _blocked_style_fail(
+        "Raising knowledge-door to v2 forces contracts/app-door.schema.json's knowledge_door pin to 2; "
+        "tests test_app_door.py and test_door_schema_artifact.py demand it. May I change that file?"
+    )
+    assert text == (
+        "⛔ Needs you · Knowledge door v2 · tk-1a2b3c4d\n"
+        "Raising knowledge-door to v2 forces contracts/app-door[.]schema[.]json's knowledge_door pin to 2. "
+        "tests test_app_door[.]py and test_door_schema_artifact[.]py demand it. May I change that file?\n"
+        "Reply here to answer."
+    )
+    assert style.check_message(text) == []
+
+
+def test_a_style_fail_blocked_question_loses_its_parentheses() -> None:
+    text = _blocked_style_fail("May I edit the app door schema (the knowledge_door pin) · it pins v1?")
+    assert "\nMay I edit the app door schema the knowledge_door pin. it pins v1?\n" in text
+    assert style.check_message(text) == []
+
+
+@pytest.mark.parametrize("question", ["", " ".join(["word"] * 25) + "?"])
+def test_a_style_fail_blocked_report_without_a_usable_question_keeps_the_fallback(question: str) -> None:
+    text = _blocked_style_fail(question)
+    assert '\nThe worker has a question. Send "details tk-1a2b3c4d" to read it.\nReply here to answer.' in text
+    assert style.check_message(text) == []
+
+
+def test_plain_text_removes_the_marks_the_rules_reject() -> None:
+    assert style.plain_text(" a (b) ;c · d  edit .env ") == "a b. c. d edit .env"
+
+
 def test_a_style_fail_report_gets_only_code_written_text() -> None:
     bad = Report("as-1", "tk-ee69ce72", ReportState.READY, "x", "", 0.0, READY.fields, style_fail=True)
     assert _render_report(bad, ticket("tk-ee69ce72", "Guards CI fix")) == (
