@@ -21,7 +21,7 @@ from .ledger import Item, ItemState, Ledger, LedgerError
 from .reporting import identity_from_workdir, report_fields, submit_report
 from .router import Assessor
 from .runtime import open_runtime, save_brief, tick
-from .store import RowRefusedError
+from .store import RowRefusedError, feed_seq, read_status_events, status_feed_path
 from .watchdog import DriftJudge
 
 _WORKER_STATES = [state.value for state in ReportState]
@@ -63,6 +63,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> None:
     )
     digest.add_argument("--hours", type=float, default=24.0)
     digest.add_argument("--send", action="store_true", help="queue it for the [digest] channel, sent on the next tick")
+    events = commands.add_parser("events", help="read the status feed every agent can follow; never writes")
+    events.add_argument("--since", type=int, default=0, metavar="SEQ", help="only events after this seq")
+    events.add_argument("--ticket", default="", metavar="TK")
+    events.add_argument("--limit", type=int, default=0, metavar="N")
+    events.add_argument(
+        "--follow", type=float, default=None, metavar="SECONDS", help="keep printing new events; 0 or less: forever"
+    )
+    events.add_argument("--json", action="store_true", help="print each event as its JSON line")
     cancel = commands.add_parser("cancel", help="stop a ticket and its worker, and tell the people on it")
     cancel.add_argument("ticket")
     cancel.add_argument("--by", default="an operator")
@@ -152,6 +160,8 @@ def run(
         return 0
     if args.superagent_command == "ledger":
         return run_ledger(args, Ledger(home / DB_FILENAME))
+    if args.superagent_command == "events":
+        return run_events(args, status_feed_path(home / DB_FILENAME))
     runtime = open_runtime(home)
     if args.superagent_command == "digest":
         text = build_digest(runtime.store, time.time() - args.hours * 3600, args.hours)
@@ -295,6 +305,39 @@ def arm_deadline(seconds: float) -> threading.Timer:
     timer.daemon = True
     timer.start()
     return timer
+
+
+def run_events(
+    args: argparse.Namespace,
+    feed: Path,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Read-only: it opens the feed only to read it, and never opens the store."""
+    last = args.since
+    printed = 0
+    deadline = None if args.follow is None or args.follow <= 0 else clock() + args.follow
+    while True:
+        limit = args.limit - printed if args.limit > 0 else 0
+        for event in read_status_events(feed, last, args.ticket, limit):
+            print(json.dumps(event, ensure_ascii=False) if args.json else _event_line(event), flush=True)
+            last = feed_seq(event)
+            printed += 1
+        if args.follow is None or (args.limit > 0 and printed >= args.limit):
+            return 0
+        if deadline is not None and clock() >= deadline:
+            return 0
+        try:
+            sleep(1.0 if deadline is None else max(0.0, min(1.0, deadline - clock())))
+        except KeyboardInterrupt:
+            return 0
+
+
+def _event_line(event: dict[str, object]) -> str:
+    text = " ".join(str(event.get("text") or event.get("title") or "").split())[:200]
+    head = " ".join(str(event.get(key, "")) for key in ("at", "type", "ticket", "state"))
+    return f"#{event['seq']} {head} — {text}"
 
 
 def board(ledger: Ledger, connectors: set[str]) -> list[Item]:

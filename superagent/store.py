@@ -4,13 +4,16 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import cast
 
 from .domain import (
     FINAL_REPORT_STATES,
@@ -151,6 +154,9 @@ SEND_RETRY_CAP_SECONDS = 1800.0
 MESSAGE_LIMIT = 1900
 ALERT_TICKET = "alert"
 RELAY_LOCK_FILENAME = "relay.lock"
+STATUS_FEED_FILENAME = "superagent-events.jsonl"
+FEED_TAIL_BYTES = 1 << 20
+_PULL = re.compile(r"https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 SEND_FIRST_RETRY_SECONDS = 30.0
 
 
@@ -188,6 +194,67 @@ def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
         f"({index}/{len(chunks)}) {chunk[:-1] if chunk.endswith(chr(10)) else chunk}"
         for index, chunk in enumerate(chunks, 1)
     ]
+
+
+def status_feed_path(db_path: Path) -> Path:
+    """The agent-readable status feed beside the store: <home>/state/superagent-events.jsonl."""
+    return db_path.with_name("state") / STATUS_FEED_FILENAME
+
+
+def read_status_events(path: Path, since_seq: int = 0, ticket: str = "", limit: int = 0) -> list[dict[str, object]]:
+    """The feed's events after since_seq, oldest first, at most limit of them. Malformed lines are skipped."""
+    try:
+        lines = path.read_bytes().splitlines()
+    except FileNotFoundError:
+        return []
+    events = [event for line in lines if (event := _feed_event(line)) is not None]
+    events = [e for e in events if feed_seq(e) > since_seq and (not ticket or e.get("ticket") == ticket)]
+    events.sort(key=feed_seq)
+    return events[:limit] if limit > 0 else events
+
+
+def feed_seq(event: Mapping[str, object]) -> int:
+    return cast(int, event["seq"])  # _feed_event keeps only events whose seq is an int
+
+
+def _feed_event(line: bytes) -> dict[str, object] | None:
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) and type(event.get("seq")) is int else None
+
+
+def _last_feed_seq(path: Path) -> int:
+    # ponytail: reads only the last 1 MiB; a feed whose last MiB is all malformed restarts seq there.
+    with path.open("rb") as feed:
+        feed.seek(max(0, feed.seek(0, os.SEEK_END) - FEED_TAIL_BYTES))
+        lines = feed.read().splitlines()
+    return max((feed_seq(event) for line in lines if (event := _feed_event(line)) is not None), default=0)
+
+
+def _event(ticket: Ticket, event_type: str, text: str, state: str, pr: Sequence[str] = ()) -> dict[str, object]:
+    # The title as router.ticket_title gives it; the router imports this module, so it cannot be imported here.
+    title = ticket.title or " ".join(ticket.goal.split()[:5]).rstrip(".,;:")
+    return {
+        "ticket_id": ticket.id,
+        "event_type": event_type,
+        "text": text,
+        "state": state,
+        "title": title,
+        "channel": ticket.channel,
+        "pr": list(dict.fromkeys(pr)),
+    }
+
+
+def _alert_event(text: str, channel: str) -> dict[str, object]:
+    return {
+        "ticket_id": ALERT_TICKET,
+        "event_type": "alert",
+        "text": f"Alert: {text}",
+        "state": "raised",
+        "channel": channel,
+    }
 
 
 def _queue(connection: sqlite3.Connection, ticket_id: str, channel: str, text: str) -> None:
@@ -341,9 +408,11 @@ class Store:
                     base_ref=claim.base_ref,
                     input_sha256=claim.input_sha256,
                 )
-                return ticket, True
-            row = connection.execute("SELECT * FROM tickets WHERE trigger_id = ?", (mandate.trigger_id,)).fetchone()
-        return _ticket_from_row(row), False
+            else:
+                row = connection.execute("SELECT * FROM tickets WHERE trigger_id = ?", (mandate.trigger_id,)).fetchone()
+                return _ticket_from_row(row), False
+        self._feed([_event(ticket, "event", "", "created")])
+        return ticket, True
 
     def ticket_for_trigger(self, trigger_id: str) -> Ticket | None:
         with self._connect() as connection:
@@ -381,11 +450,17 @@ class Store:
     def end_ticket(self, ticket_id: str, *, failed_outcome: str = "") -> None:
         now = time.time()
         with self._connect() as connection:
-            connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (TicketStatus.ENDED.value, ticket_id))
+            changed = connection.execute(
+                "UPDATE tickets SET status = ? WHERE id = ? AND status != ?",
+                (TicketStatus.ENDED.value, ticket_id, TicketStatus.ENDED.value),
+            ).rowcount
             if failed_outcome:
                 _release_row(connection, ticket_id, now, failed_outcome, failed=True)
             else:
                 _release_row(connection, ticket_id, now, "ended")
+            row = connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if changed and row is not None:
+            self._feed([_event(_ticket_from_row(row), "event", failed_outcome, "ended")])
 
     def cancel_ticket(self, ticket_id: str) -> list[Assignment]:
         """Atomically end a live ticket, revoke its running assignments, and release any row lease."""
@@ -406,6 +481,8 @@ class Store:
             )
             connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (TicketStatus.ENDED.value, ticket_id))
             _release_row(connection, ticket_id, now, "cancelled")
+            ticket = _ticket_from_row(connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone())
+        self._feed([_event(ticket, "event", "", "cancelled")])
         return [replace(_assignment_from_row(item), status=AssignmentStatus.ENDED) for item in running]
 
     def orphaned_tickets(self, older_than_seconds: float) -> list[Ticket]:
@@ -565,6 +642,7 @@ class Store:
     ) -> Report:
         """With verdict, (path, sha256, commit) of the verdict a staged ready report carried, kept with the report."""
         now = time.time()
+        ended: Ticket | None = None
         with self._connect() as connection:
             row = _running_assignment(connection, assignment_id, token)
             if scope_class:
@@ -587,7 +665,10 @@ class Store:
                     (AssignmentStatus.ENDED.value, now, assignment_id),
                 )
                 status = TicketStatus.WAITING if state is ReportState.BLOCKED else TicketStatus.ENDED
+                ticket = connection.execute("SELECT * FROM tickets WHERE id = ?", (row["ticket_id"],)).fetchone()
                 connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (status.value, row["ticket_id"]))
+                if status is TicketStatus.ENDED and ticket["status"] != TicketStatus.ENDED.value:
+                    ended = _ticket_from_row(ticket)
             if state is ReportState.PROGRESS:
                 _renew_row_lease(connection, row["ticket_id"], now)
             elif state is ReportState.READY:
@@ -595,6 +676,8 @@ class Store:
             elif state in FINAL_REPORT_STATES:
                 text = f"{summary}\n{fields.details if fields else ''}"
                 _release_row(connection, row["ticket_id"], now, _failed_outcome(text), failed=True)
+        if ended is not None:
+            self._feed([_event(ended, "event", state.value, "ended")])
         return Report(assignment_id, row["ticket_id"], state, summary, question, now, fields, style_fail)
 
     def approve_plan(
@@ -718,6 +801,7 @@ class Store:
         render_escalation: Callable[[str, str, Ticket, int], str],
     ) -> None:
         now = time.time()
+        events: list[dict[str, object]] = []
         with self._connect() as connection:
             # reports and tickets share no column name, so one row holds both.
             reports = connection.execute(
@@ -725,8 +809,11 @@ class Store:
                 "WHERE r.relayed_at IS NULL ORDER BY r.seq"
             ).fetchall()
             for row in reports:
-                text = render_report(_report_from_row(row), _ticket_from_row(row))
+                report, ticket = _report_from_row(row), _ticket_from_row(row)
+                text = render_report(report, ticket)
                 if text is not None:
+                    links = (*report.fields.links, report.summary) if report.fields else (report.summary,)
+                    events.append(_event(ticket, "report", text, report.state.value, _PULL.findall(" ".join(links))))
                     _queue(connection, row["ticket_id"], row["channel"], text)
                 connection.execute("UPDATE reports SET relayed_at = ? WHERE seq = ?", (now, row["seq"]))
             escalations = connection.execute(
@@ -737,9 +824,12 @@ class Store:
                 (RepairAction.RESTART.value, RepairAction.ESCALATE.value),
             ).fetchall()
             for row in escalations:
-                text = render_escalation(row["verdict"], row["reason"], _ticket_from_row(row), row["restarts"])
+                ticket = _ticket_from_row(row)
+                text = render_escalation(row["verdict"], row["reason"], ticket, row["restarts"])
+                events.append(_event(ticket, "alert", text, "stuck"))
                 _queue(connection, row["id"], row["channel"], text)
                 connection.execute("UPDATE watchdog_events SET relayed_at = ? WHERE seq = ?", (now, row["event_seq"]))
+        self._feed(events)
 
     @contextmanager
     def relay_lock(self) -> Iterator[None]:
@@ -751,6 +841,56 @@ class Store:
             yield
         finally:
             os.close(descriptor)
+
+    @property
+    def status_feed_path(self) -> Path:
+        return status_feed_path(self.path)
+
+    def append_status_event(
+        self,
+        ticket_id: str,
+        event_type: str,
+        text: str,
+        state: str = "",
+        title: str = "",
+        channel: str = "",
+        pr: Sequence[str] = (),
+    ) -> dict[str, object]:
+        """Append one line to the status feed. The lock is a flock on the feed itself, not relay_lock: the relay
+        calls move_to_outbox inside relay_lock and a flock does not nest, so relay_lock here would deadlock."""
+        path = self.status_feed_path
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            now = time.time()
+            event: dict[str, object] = {
+                "seq": _last_feed_seq(path) + 1,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                "at_epoch": now,
+                "type": event_type,
+                "ticket": ticket_id,
+                "title": title,
+                "state": state,
+                "channel": channel,
+                "text": text,
+                "pr": list(pr),
+            }
+            os.write(descriptor, (json.dumps(event, ensure_ascii=False) + "\n").encode())
+        finally:
+            os.close(descriptor)
+        return event
+
+    def status_events(self, since_seq: int = 0, ticket: str = "", limit: int = 0) -> list[dict[str, object]]:
+        return read_status_events(self.status_feed_path, since_seq, ticket, limit)
+
+    def _feed(self, events: Sequence[Mapping[str, object]]) -> None:
+        """Write events after their transaction commits. A feed that cannot be written must not stop the relay."""
+        for event in events:
+            try:
+                self.append_status_event(**event)  # type: ignore[arg-type]
+            except OSError as error:
+                print(f"superagent: status feed not written: {error}", file=sys.stderr)
 
     def final_reports_since(self, since: float) -> list[tuple[DigestItem, ReportState]]:
         with self._connect() as connection:
@@ -828,6 +968,7 @@ class Store:
                     connection.execute("UPDATE alerts SET notified_at = ? WHERE key = ?", (now, key))
                     _queue(connection, ALERT_TICKET, channel, f"Alert: {text}")
                     raised.append(text)
+        self._feed([_alert_event(text, channel) for text in raised])
         return raised, resolved
 
     def raise_alert_now(self, key: str, text: str, channel: str) -> bool:
@@ -842,6 +983,7 @@ class Store:
                 return False
             connection.execute("UPDATE alerts SET notified_at = ? WHERE key = ?", (now, key))
             _queue(connection, ALERT_TICKET, channel, f"Alert: {text}")
+        self._feed([_alert_event(text, channel)])
         return True
 
     def active_alerts(self) -> list[dict[str, object]]:
