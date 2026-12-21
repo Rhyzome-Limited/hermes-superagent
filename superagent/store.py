@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
 
+from .agents import redact
 from .domain import (
     FINAL_REPORT_STATES,
     Admission,
@@ -155,7 +156,6 @@ MESSAGE_LIMIT = 1900
 ALERT_TICKET = "alert"
 RELAY_LOCK_FILENAME = "relay.lock"
 STATUS_FEED_FILENAME = "superagent-events.jsonl"
-FEED_TAIL_BYTES = 1 << 20
 _PULL = re.compile(r"https?://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 SEND_FIRST_RETRY_SECONDS = 30.0
 
@@ -226,11 +226,26 @@ def _feed_event(line: bytes) -> dict[str, object] | None:
 
 
 def _last_feed_seq(path: Path) -> int:
-    # ponytail: reads only the last 1 MiB; a feed whose last MiB is all malformed restarts seq there.
     with path.open("rb") as feed:
-        feed.seek(max(0, feed.seek(0, os.SEEK_END) - FEED_TAIL_BYTES))
-        lines = feed.read().splitlines()
-    return max((feed_seq(event) for line in lines if (event := _feed_event(line)) is not None), default=0)
+        return max((feed_seq(event) for line in feed if (event := _feed_event(line)) is not None), default=0)
+
+
+def _repair_feed_tail(descriptor: int, size: int) -> int:
+    """Truncate an incomplete trailing line so the next append starts at a line boundary."""
+    if size == 0 or os.pread(descriptor, 1, size - 1) == b"\n":
+        return size
+    position = size
+    while position > 0:
+        start = max(0, position - 65536)
+        chunk = os.pread(descriptor, position - start, start)
+        index = chunk.rfind(b"\n")
+        if index != -1:
+            truncated = start + index + 1
+            os.ftruncate(descriptor, truncated)
+            return truncated
+        position = start
+    os.ftruncate(descriptor, 0)
+    return 0
 
 
 def _event(ticket: Ticket, event_type: str, text: str, state: str, pr: Sequence[str] = ()) -> dict[str, object]:
@@ -482,7 +497,7 @@ class Store:
             connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (TicketStatus.ENDED.value, ticket_id))
             _release_row(connection, ticket_id, now, "cancelled")
             ticket = _ticket_from_row(connection.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone())
-        self._feed([_event(ticket, "event", "", "cancelled")])
+        self._feed([_event(ticket, "event", "", "cancelled")], blocking=False)
         return [replace(_assignment_from_row(item), status=AssignmentStatus.ENDED) for item in running]
 
     def orphaned_tickets(self, older_than_seconds: float) -> list[Ticket]:
@@ -855,14 +870,18 @@ class Store:
         title: str = "",
         channel: str = "",
         pr: Sequence[str] = (),
+        blocking: bool = True,
     ) -> dict[str, object]:
         """Append one line to the status feed. The lock is a flock on the feed itself, not relay_lock: the relay
         calls move_to_outbox inside relay_lock and a flock does not nest, so relay_lock here would deadlock."""
         path = self.status_feed_path
         path.parent.mkdir(mode=0o700, exist_ok=True)
-        descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        os.chmod(path.parent, 0o700)
+        descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            os.fchmod(descriptor, 0o600)
+            fcntl.flock(descriptor, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            start_size = _repair_feed_tail(descriptor, os.fstat(descriptor).st_size)
             now = time.time()
             event: dict[str, object] = {
                 "seq": _last_feed_seq(path) + 1,
@@ -870,13 +889,26 @@ class Store:
                 "at_epoch": now,
                 "type": event_type,
                 "ticket": ticket_id,
-                "title": title,
+                "title": redact(title),
                 "state": state,
                 "channel": channel,
-                "text": text,
+                "text": redact(text),
                 "pr": list(pr),
             }
-            os.write(descriptor, (json.dumps(event, ensure_ascii=False) + "\n").encode())
+            payload = (json.dumps(event, ensure_ascii=False) + "\n").encode()
+            try:
+                written = 0
+                while written < len(payload):
+                    count = os.write(descriptor, payload[written:])
+                    if count <= 0:
+                        raise OSError("short write to status feed")
+                    written += count
+            except BaseException:
+                try:
+                    os.ftruncate(descriptor, start_size)
+                except OSError:
+                    pass
+                raise
         finally:
             os.close(descriptor)
         return event
@@ -884,11 +916,11 @@ class Store:
     def status_events(self, since_seq: int = 0, ticket: str = "", limit: int = 0) -> list[dict[str, object]]:
         return read_status_events(self.status_feed_path, since_seq, ticket, limit)
 
-    def _feed(self, events: Sequence[Mapping[str, object]]) -> None:
+    def _feed(self, events: Sequence[Mapping[str, object]], *, blocking: bool = True) -> None:
         """Write events after their transaction commits. A feed that cannot be written must not stop the relay."""
         for event in events:
             try:
-                self.append_status_event(**event)  # type: ignore[arg-type]
+                self.append_status_event(**event, blocking=blocking)  # type: ignore[arg-type]
             except OSError as error:
                 print(f"superagent: status feed not written: {error}", file=sys.stderr)
 

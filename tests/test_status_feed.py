@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import stat
 from pathlib import Path
 
@@ -127,3 +128,66 @@ def test_follow_prints_an_event_added_in_its_window_then_returns(
     assert run_events(args, store.status_feed_path, clock=lambda: now[0], sleep=sleep) == 0
     assert [json.loads(line)["text"] for line in capsys.readouterr().out.splitlines()] == ["during"]
     assert now[0] == pytest.approx(0.3)
+
+
+def test_permissions_are_enforced_on_existing_feed_objects(tmp_path: Path) -> None:
+    store = Store(tmp_path / "superagent.db")
+    state = store.status_feed_path.parent
+    state.mkdir(mode=0o755)
+    store.status_feed_path.write_text("")
+    os.chmod(state, 0o755)
+    os.chmod(store.status_feed_path, 0o644)
+    store.append_status_event("tk-1", "event", "one")
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.status_feed_path.stat().st_mode) == 0o600
+
+
+def test_secret_text_and_title_are_redacted_in_the_feed(tmp_path: Path) -> None:
+    store = Store(tmp_path / "superagent.db")
+    event = store.append_status_event("tk-1", "report", "token=supersecret", title="password=hunter2")
+    assert "supersecret" not in event["text"] and "hunter2" not in event["title"]
+    assert "[redacted]" in event["text"] and "[redacted]" in event["title"]
+
+
+def test_a_short_write_is_retried_and_a_failed_write_is_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(tmp_path / "superagent.db")
+    real_write = os.write
+    calls = {"n": 0}
+
+    def short_write(descriptor: int, data: bytes) -> int:
+        calls["n"] += 1
+        return real_write(descriptor, data[:7] if calls["n"] == 1 else data)
+
+    monkeypatch.setattr("superagent.store.os.write", short_write)
+    first = store.append_status_event("tk-1", "event", "one")
+    assert first["seq"] == 1 and [e["text"] for e in store.status_events()] == ["one"]
+
+    def failing_write(descriptor: int, data: bytes) -> int:
+        real_write(descriptor, data[:5])
+        raise OSError("disk full")
+
+    monkeypatch.setattr("superagent.store.os.write", failing_write)
+    before = store.status_feed_path.read_bytes()
+    with pytest.raises(OSError):
+        store.append_status_event("tk-1", "event", "two")
+    assert store.status_feed_path.read_bytes() == before
+
+
+def test_an_incomplete_tail_is_truncated_before_the_next_append(tmp_path: Path) -> None:
+    store = Store(tmp_path / "superagent.db")
+    store.append_status_event("tk-1", "event", "one")
+    with store.status_feed_path.open("ab") as feed:
+        feed.write(b'{"seq": 99, "text": "partial')
+    second = store.append_status_event("tk-2", "event", "two")
+    assert second["seq"] == 2
+    assert [event["seq"] for event in store.status_events()] == [1, 2]
+    assert b"partial" not in store.status_feed_path.read_bytes()
+
+
+def test_seq_is_not_reused_after_a_large_event(tmp_path: Path) -> None:
+    store = Store(tmp_path / "superagent.db")
+    first = store.append_status_event("tk-1", "event", "x" * ((1 << 20) + 100))
+    second = store.append_status_event("tk-2", "event", "after")
+    assert (first["seq"], second["seq"]) == (1, 2)
